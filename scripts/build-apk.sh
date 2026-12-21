@@ -233,6 +233,11 @@ for daemon in build/guest-installer/idroid-installd build/guest-installer/idroid
   fi
 done
 (cd "$O" && zip -q -r base.apk assets/daemons)
+if [ -f build/ftvc/idroid-carplay-encoder.dylib ]; then
+  mkdir -p "$O/assets/carplay"
+  cp build/ftvc/idroid-carplay-encoder.dylib "$O/assets/carplay/"
+  (cd "$O" && zip -q base.apk assets/carplay/idroid-carplay-encoder.dylib)
+fi
 mkdir -p "$O/assets/daemons-mac"
 if [ -f build/guest-dns/idroid-dns-mac ]; then
   cp build/guest-dns/idroid-dns-mac "$O/assets/daemons-mac/idroid-dns"
