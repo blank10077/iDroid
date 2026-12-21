@@ -11,6 +11,13 @@
 
 #include "base.h"
 
+#ifdef IDROID_FTVC_ENCODER
+#include "../carplay/avc_timing.h"
+#include "../carplay/ftvc.h"
+#include "../carplay/ftvc_pixels.h"
+static IDroidFtvcOpen openDisplayStream;
+#endif
+
 // VideoToolbox's local encoder interface, observed with a registered encoder
 // and VTCompressionSession on iPhone14,7 (24B156). Only cameracaptured loads this ISP.
 static const void *(*encoderClass)(void);
@@ -74,8 +81,20 @@ static void finalize(CFTypeRef object) {
 }
 
 static bool configure(struct Encoder *e) {
+#ifdef IDROID_FTVC_ENCODER
+  if (!openDisplayStream || e->width <= 0 || e->height <= 0 ||
+      e->width > 4096 || e->height > 4096 || ((e->width | e->height) & 1)) return false;
+  unsigned fps = 0;
+  int fd = openDisplayStream(e->width, e->height, &fps);
+  if (fd < 0) return false;
+  if (!fps || fps > 240) {
+    close(fd);
+    return false;
+  }
+#else
   int fd = open("/dev/idroid-camera-encoder", O_RDWR | O_CLOEXEC);
   if (fd < 0) return false;
+#endif
   e->socket = fd;
   struct timeval timeout = {2, 0};
   int one = 1;
@@ -90,6 +109,14 @@ static bool configure(struct Encoder *e) {
   NSMutableData *config = [NSMutableData dataWithLength:sizes[0] + sizes[1]];
   if (!transfer(fd, config.mutableBytes, config.length, false)) return false;
   const uint8_t *params[] = {config.bytes, (const uint8_t *)config.bytes + sizes[0]};
+#ifdef IDROID_FTVC_ENCODER
+  uint8_t timed[400];
+  size_t n = ftvcAvcTiming(params[0], sizes[0], fps, timed, sizeof timed);
+  if (n) {
+    params[0] = timed;
+    sizes[0] = n;
+  }
+#endif
   return CMVideoFormatDescriptionCreateFromH264ParameterSets(NULL, 2, params, sizes, 4, &e->format) == 0;
 }
 
@@ -109,7 +136,14 @@ static int start(CFTypeRef object, void *session, CMVideoDimensions size) {
   // Accept a full capture pool while the first encoded replies are pending.
   e->slots = dispatch_semaphore_create(6);
   NSDictionary *attributes = @{
+#ifdef IDROID_FTVC_ENCODER
+    (id)kCVPixelBufferPixelFormatTypeKey : @[
+      @(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange),
+      @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    ],
+#else
     (id)kCVPixelBufferPixelFormatTypeKey : @(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange),
+#endif
     (id)kCVPixelBufferWidthKey : @(size.width),
     (id)kCVPixelBufferHeightKey : @(size.height),
     (id)kCVPixelBufferIOSurfacePropertiesKey : @{}
@@ -118,6 +152,15 @@ static int start(CFTypeRef object, void *session, CMVideoDimensions size) {
 }
 
 static bool sendPixel(struct Encoder *e, CVPixelBufferRef pixel, bool sync) {
+#ifdef IDROID_FTVC_ENCODER
+  if (!pixel || CVPixelBufferGetWidth(pixel) != (size_t)e->width ||
+      CVPixelBufferGetHeight(pixel) != (size_t)e->height ||
+      CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) return false;
+  bool packed = ftvcPack(pixel, e->pixels + 1, e->width, e->height);
+  CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
+  e->pixels[0] = sync;
+  return packed && transfer(e->socket, e->pixels, 1 + (size_t)e->width * e->height * 3 / 2, true);
+#else
   if (CVPixelBufferGetPixelFormatType(pixel) != kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange ||
       CVPixelBufferGetWidth(pixel) != e->width || CVPixelBufferGetHeight(pixel) != e->height ||
       CVPixelBufferLockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly)) return false;
@@ -134,6 +177,7 @@ static bool sendPixel(struct Encoder *e, CVPixelBufferRef pixel, bool sync) {
   }
   CVPixelBufferUnlockBaseAddress(pixel, kCVPixelBufferLock_ReadOnly);
   return transfer(e->socket, e->pixels, p - e->pixels, true);
+#endif
 }
 
 // Annex B can mix three- and four-byte start codes. MOV samples use four-byte lengths.
@@ -155,6 +199,12 @@ static CMBlockBufferRef accessUnit(const uint8_t *p, size_t size) {
     size_t begin = offset + (p[offset + 2] == 1 ? 3 : 4);
     offset = nextNAL(p, begin, size);
     if (offset <= begin) goto fail;
+#ifdef IDROID_FTVC_ENCODER
+    // The sample description carries the timed SPS and PPS. A repeated
+    // in-band copy would replace the clock with the original untimed one.
+    unsigned type = p[begin] & 31;
+    if (type == 7 || type == 8 || type == 9) continue;
+#endif
     size_t count = offset - begin;
     uint32_t length = htonl(count);
     size_t at = CMBlockBufferGetDataLength(block);
@@ -162,6 +212,9 @@ static CMBlockBufferRef accessUnit(const uint8_t *p, size_t size) {
         CMBlockBufferReplaceDataBytes(&length, block, at, 4) ||
         CMBlockBufferReplaceDataBytes(p + begin, block, at + 4, count)) goto fail;
   }
+#ifdef IDROID_FTVC_ENCODER
+  if (!CMBlockBufferGetDataLength(block)) goto fail;
+#endif
   return block;
 fail:
   CFRelease(block);
@@ -186,11 +239,25 @@ static OSStatus receiveSample(struct Encoder *e, CMTime pts, CMTime duration,
   OSStatus status = CMSampleBufferCreateReady(NULL, block, e->format, 1, 1, &timing, 1, &count, &sample);
   CFRelease(block);
   if (status) return status;
+#ifdef IDROID_FTVC_ENCODER
+  // The display sender needs an explicit random access indication to
+  // start the stream. Camera samples keep their existing attachments.
+  CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
+  if (!attachments || !CFArrayGetCount(attachments)) {
+    CFRelease(sample);
+    return kVTAllocationFailedErr;
+  }
+  CFMutableDictionaryRef info = (CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
+  CFDictionarySetValue(info, kCMSampleAttachmentKey_DependsOnOthers,
+                       length < 0 ? kCFBooleanTrue : kCFBooleanFalse);
+  if (length < 0) CFDictionarySetValue(info, kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
+#else
   if (length < 0) {
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sample, true);
     CFDictionarySetValue((CFMutableDictionaryRef)CFArrayGetValueAtIndex(attachments, 0),
                          kCMSampleAttachmentKey_NotSync, kCFBooleanTrue);
   }
+#endif
   *out = sample;
   return 0;
 }
@@ -199,6 +266,13 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
                   CFDictionaryRef options, VTEncodeInfoFlags *flags) {
   struct Encoder *e = CMBaseObjectGetDerivedStorage(object);
   bool sync = [((NSDictionary *)options)[(id)kVTEncodeFrameOptionKey_ForceKeyFrame] boolValue];
+#ifdef IDROID_FTVC_ENCODER
+  // Additional sync requests observed on the 24B156 CarPlay display.
+  NSDictionary *hints = (NSDictionary *)options;
+  id frameType = hints[@"UserFrameType"];
+  if (([frameType respondsToSelector:@selector(intValue)] && [frameType intValue] == 3) ||
+      hints[@"SetDPB"]) sync = true;
+#endif
   // Don't stall upstream processing on a codec round trip. Bound the number
   // of outstanding replies and preserve submission order through flush.
   dispatch_semaphore_wait(e->slots, DISPATCH_TIME_FOREVER);
@@ -218,7 +292,12 @@ static int encode(CFTypeRef object, void *source, CVPixelBufferRef pixel, CMTime
         status = receiveSample(e, pts, duration, &sample);
         if (status) status = failSession(e, status);
       }
+#ifdef IDROID_FTVC_ENCODER
+      OSStatus sent = emit(e->session, source, status, kVTEncodeInfo_Asynchronous, sample);
+      if (sent) failSession(e, sent);
+#else
       emit(e->session, source, status, kVTEncodeInfo_Asynchronous, sample);
+#endif
       if (sample) CFRelease(sample);
       dispatch_semaphore_signal(e->slots);
     }
@@ -233,6 +312,9 @@ static int complete(CFTypeRef object, CMTime until) {
 }
 
 static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
+#ifdef IDROID_FTVC_ENCODER
+  if (type != 'ftvc' || !out || !openDisplayStream) return kVTParameterErr;
+#endif
   static const struct Base base = {.version = 1, .storage = sizeof(struct Encoder),
                                   .invalidate = invalidate, .finalize = finalize};
   static const struct {
@@ -252,14 +334,40 @@ static int create(OSType type, CFAllocatorRef allocator, CFTypeRef *out) {
   return rc;
 }
 
-__attribute__((constructor)) static void registerEncoder(void) {
+static OSStatus registerLocalEncoder(OSType type) {
   OSStatus (*reg)(OSType, CFDictionaryRef, typeof(create) *) = dlsym(RTLD_DEFAULT, "VTRegisterVideoEncoderWithInfo");
   encoderClass = dlsym(RTLD_DEFAULT, "VTVideoEncoderGetClassID");
   setAttributes = dlsym(RTLD_DEFAULT, "VTEncoderSessionSetPixelBufferAttributes");
   emit = dlsym(RTLD_DEFAULT, "VTEncoderSessionEmitEncodedFrame");
-  if (!reg || !encoderClass || !setAttributes || !emit) return;
+  if (!reg || !encoderClass || !setAttributes || !emit) return kVTVideoEncoderNotAvailableNowErr;
   @autoreleasepool {
+#ifdef IDROID_FTVC_ENCODER
+    // Keep the registration metadata alive for later registry queries.
+    // Use the display selection priority tested with the 24B156 ftvc path.
+    static NSDictionary *info;
+    info = [@{@"VTRating": @1000000, @"VTIsHardwareAccelerated": @YES} retain];
+#else
     NSDictionary *info = @{@"VTRating": @500, @"VTIsHardwareAccelerated": @YES};
-    reg(kCMVideoCodecType_H264, (CFDictionaryRef)info, create);
+#endif
+    return reg(type, (CFDictionaryRef)info, create);
   }
 }
+
+#ifdef IDROID_FTVC_ENCODER
+// 24B156 requests ftvc for the CarPlay virtual display. The optional target
+// deliberately has no initializer and never registers for ordinary H.264.
+OSStatus idroidRegisterFtvcEncoder(IDroidFtvcOpen openStream) {
+  if (!openStream) return kVTParameterErr;
+  static dispatch_once_t once;
+  static OSStatus result;
+  dispatch_once(&once, ^{
+    openDisplayStream = openStream;
+    result = registerLocalEncoder('ftvc');
+  });
+  return openStream == openDisplayStream ? result : kVTParameterErr;
+}
+#else
+__attribute__((constructor)) static void registerEncoder(void) {
+  registerLocalEncoder(kCMVideoCodecType_H264);
+}
+#endif
