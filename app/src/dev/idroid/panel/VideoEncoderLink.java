@@ -89,8 +89,8 @@ final class VideoEncoderLink {
         submit(0);
         receive(0);
         MediaFormat output = codec.getOutputFormat();
-        byte[] sps = parameterSet(output, "csd-0", 7);
-        byte[] pps = parameterSet(output, "csd-1", 8);
+        byte[][] sets = AvcProtocol.encoderParameterSets(output.getByteBuffer("csd-0"), output.getByteBuffer("csd-1"));
+        byte[] sps = sets[0], pps = sets[1];
         out.writeInt(sps.length);
         out.writeInt(pps.length);
         out.write(sps);
@@ -173,11 +173,5 @@ final class VideoEncoderLink {
                 codec.releaseOutputBuffer(index, false);
             }
         }
-    }
-
-    private static byte[] parameterSet(MediaFormat format, String name, int type) throws IOException {
-        ByteBuffer data = format.getByteBuffer(name);
-        if (type == 8 && (data == null || !data.hasRemaining())) data = format.getByteBuffer("csd-0");
-        return AvcProtocol.encoderParameterSet(data, type);
     }
 }
