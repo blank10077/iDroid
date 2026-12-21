@@ -2311,13 +2311,6 @@ uint64_t carplay_scope(const wifi::CarPlayLink& link) {
 constexpr uint64_t kCarPlayBlocked = UINT64_MAX;
 std::atomic<bool> g_has_carplay_sockets{false};
 
-bool stale_carplay_socket(int fd) {
-  if (!g_has_carplay_sockets.load(std::memory_order_acquire)) return false;
-  auto meta = socket_meta(fd, false);
-  uint64_t scope = meta ? meta->carplay.load(std::memory_order_acquire) : 0;
-  return scope && (scope == kCarPlayBlocked || scope != carplay_scope(wifi::carplay_link()));
-}
-
 bool scope_carplay(int fd, SocketMeta& meta, const wifi::CarPlayLink& link) {
   g_has_carplay_sockets.store(true, std::memory_order_release);
   uint64_t was = 0;
@@ -2339,17 +2332,27 @@ bool scope_carplay(int fd, SocketMeta& meta, const wifi::CarPlayLink& link) {
 // Source selection for mDNS belongs to the datagram. The responder may use
 // this same socket for another interface immediately after a session ends.
 int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
+  const int display = static_cast<int>(default_host_ifindex());
   in_pktinfo info{};
-  info.ipi_ifindex = static_cast<int>(default_host_ifindex());
-  info.ipi_spec_dst.s_addr = link.local;
-  if (info.ipi_ifindex <= 1 || wifi::carplay_link() != link) return d::err(ENETUNREACH);
+  cmsghdr* selected = nullptr;
   msghdr msg{};
   msg.msg_control = control.data();
   msg.msg_controllen = control.size();
   for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
     if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != kLinuxIpPktInfo) continue;
     if (c->cmsg_len != CMSG_LEN(sizeof info)) return d::EINVAL_;
-    memcpy(CMSG_DATA(c), &info, sizeof info);
+    // control_to_host already translated the interface. A datagram for
+    // another link (including lo0) need not have a usable display route.
+    memcpy(&info, CMSG_DATA(c), sizeof info);
+    if ((info.ipi_ifindex && info.ipi_ifindex != display) ||
+        (info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)) return 0;
+    selected = c;
+  }
+  if (display <= 1 || wifi::carplay_link() != link) return d::err(ENETUNREACH);
+  info.ipi_ifindex = display;
+  info.ipi_spec_dst.s_addr = link.local;
+  if (selected) {
+    memcpy(CMSG_DATA(selected), &info, sizeof info);
     return 0;
   }
   size_t end = control.size();
@@ -2816,18 +2819,22 @@ Sys accept_socket(int fd, uint64_t dst, uint64_t len) {
   socklen_t dev_len = sizeof dev;
   bool local = !getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, dev, &dev_len) && !strcmp(dev, "lo");
   auto meta = socket_meta(fd, false);
+  auto accepted = meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   if ((meta && meta->carplay_callback.load()) || (!local && !loopback(peer.storage))) {
     Address here;
     const auto link = wifi::carplay_link();
-    if (getsockname(conn, here.ptr(), &here.len) || !carplay_callback(fd, link, here.storage, &peer.storage) ||
+    if (!accepted || getsockname(conn, here.ptr(), &here.len) ||
+        !carplay_callback(fd, link, here.storage, &peer.storage) ||
         !wifi::watch_carplay_socket(conn, link)) {
+      meta_close(conn);
       close(conn);
       return Sys::fail(d::err(ECONNABORTED));
     }
+    // An accepted socket shares the listener's session, not its right to listen.
+    accepted->carplay.store(carplay_scope(link), std::memory_order_release);
   }
   set_inert_ctl(conn, false);
   set_local_dgram(conn, false);
-  meta_install_fresh(conn, peer.storage.ss_family == AF_INET || peer.storage.ss_family == AF_INET6);
   tcp_endpoints::connected(conn);
   // Darwin's new socket has the listener's O_NONBLOCK; Linux's starts without.
   int flags = fcntl(fd, F_GETFL);
@@ -4545,6 +4552,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
 bool net_multipath(int fd) { return is_multipath_fd(fd); }
+
+bool stale_carplay_socket(int fd) {
+  if (!g_has_carplay_sockets.load(std::memory_order_acquire)) return false;
+  auto meta = socket_meta(fd, false);
+  uint64_t scope = meta ? meta->carplay.load(std::memory_order_acquire) : 0;
+  return scope && (scope == kCarPlayBlocked || scope != carplay_scope(wifi::carplay_link()));
+}
+
+// Called only when the watched fd goes away. Search after meta_close,
+// under the Wi-Fi lock, so concurrent closes cannot hand the watch back
+// to an already closed alias. Includes duplicates made before the bind.
+int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+  std::lock_guard<std::mutex> hold(g_meta_lock);
+  for (size_t i = 0; i < g_fd_meta.size(); ++i) {
+    int fd = static_cast<int>(i);
+    if (fd == closing || !g_fd_meta[i] || !g_fd_meta[i]->carplay.load()) continue;
+    struct stat st{};
+    if (!fstat(fd, &st) && st.st_dev == dev && st.st_ino == ino) return fd;
+  }
+  return -1;
+}
 
 bool net_route_fd(int fd) {
   if (!g_has_routes) return false;

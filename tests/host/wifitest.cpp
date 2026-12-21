@@ -82,6 +82,14 @@ static std::atomic<uint32_t> g_mock_en0_addr{0};
 static std::atomic<uint32_t> g_mock_en0_mask{0};
 
 namespace trap {
+// Stand in for bsd_net's descriptor table. socktest exercises its lookup.
+static int surviving_alias = -1;
+int carplay_socket_alias(int closing, dev_t dev, ino_t ino) {
+  struct stat st{};
+  if (surviving_alias >= 0 && surviving_alias != closing && !fstat(surviving_alias, &st) &&
+      st.st_dev == dev && st.st_ino == ino) return surviving_alias;
+  return -1;
+}
 static NetworkRoute route;
 NetworkRoute network_route() { return route; }
 bool net_en0_ipv4(uint32_t* addr, uint32_t* mask) {
@@ -904,6 +912,42 @@ void test_carplay() {
   wifi::report(r);
   check(!wifi::carplay_link(), "CarPlay is opt-in");
   g_carplay = true;
+
+  // The pending token must be cancellable before Android associates or
+  // reports the first IPv4 address. A late callback survives neither an
+  // off/on cycle nor a request first announced with guest Wi-Fi off.
+  {
+    auto pending = r;
+    pending.carplay_peer = pending.ipv4_addr = pending.ipv4_mask = 0;
+    pending.associated = 0;
+    uint32_t cursor = wifi::latest_command_seq();
+    auto expect = [&](uint32_t op, const char* message) {
+      wifi::Command cmd{};
+      uint32_t next;
+      check(wifi::next_command(cursor, &cmd, &next) && cmd.op == op &&
+            cmd.arg == pending.carplay_session, message);
+      cursor = next;
+    };
+    wifi::report(pending);
+    check(!wifi::carplay_link(), "pending handoff grants no route");
+    expect(wifi::kCmdApproveCarPlay, "approve association only after learning its generation");
+    wifi::report(pending);
+    check(wifi::latest_command_seq() == cursor, "no duplicate approval");
+    check(!a80211_set(19, nullptr, 0).err, "power off before IPv4");
+    expect(wifi::kCmdLeaveCarPlay, "cancel pending request before DHCP");
+    uint32_t power[] = {1, 1, 1};
+    check(!a80211_set(19, power, sizeof power).err, "turn Wi-Fi back on");
+    wifi::report(r);
+    check(!wifi::carplay_link(), "late IPv4 after power cycle cannot restore a request");
+    check(!a80211_set(19, nullptr, 0).err, "power off before pending report");
+    pending.carplay_session = ++r.carplay_session;
+    wifi::report(pending);
+    expect(wifi::kCmdLeaveCarPlay, "deny a request announced while off");
+    check(!a80211_set(19, power, sizeof power).err, "power on for a new selection");
+    wifi::report(r);
+    check(!wifi::carplay_link(), "late report after denial stays revoked");
+    ++r.carplay_session;
+  }
   wifi::report(r);
   strcpy(g_exe_path, "/usr/libexec/another");
   check(!wifi::carplay_link(), "unrelated processes keep Android's normal route");
@@ -935,6 +979,7 @@ void test_carplay() {
   wifi::report(r);
   check(!wifi::carplay_link(), "published VPN path denies a physical network override");
   trap::route.flags = 0x2d;  // known cellular path
+  ++r.carplay_session;  // the VPN invalidated the earlier request
   r.ipv4_gw = 0;
   wifi::report(r);
   auto current = wifi::carplay_link();
@@ -946,7 +991,7 @@ void test_carplay() {
   wifi::Command command{};
   uint32_t cursor;
   check(wifi::next_command(seq, &command, &cursor) && command.op == wifi::kCmdLeaveCarPlay &&
-        command.arg == link.session, "release only the session the guest turned off");
+        command.arg == current.session, "release only the session the guest turned off");
   uint32_t power[] = {1, 1, 1};
   check(!a80211_set(19, power, sizeof power).err, "power on again");
   wifi::report(r);
@@ -959,13 +1004,19 @@ void test_carplay() {
   int pair[2];
   if (!socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair)) {
     check(wifi::watch_carplay_socket(pair[0], wifi::carplay_link()), "watch a private test socket");
-    wifi::set_client_connected(false);
-    pollfd p{pair[1], POLLIN, 0};
-    char byte;
-    check(poll(&p, 1, 1000) > 0 && recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0,
-          "panel disconnect revokes a live callback");
+    trap::surviving_alias = dup(pair[0]);
+    check(trap::surviving_alias >= 0, "duplicate the watched socket");
     wifi::on_fd_closed(pair[0]);
     close(pair[0]);
+    pollfd p{pair[1], POLLIN, 0};
+    check(poll(&p, 1, 0) == 0, "closing one descriptor keeps its alias alive");
+    wifi::set_client_connected(false);
+    char byte;
+    check(poll(&p, 1, 1000) > 0 && recv(pair[1], &byte, 1, MSG_DONTWAIT) == 0,
+          "panel disconnect shuts down the remaining alias");
+    wifi::on_fd_closed(trap::surviving_alias);
+    close(trap::surviving_alias);
+    trap::surviving_alias = -1;
     close(pair[1]);
   } else {
     check(false, "CarPlay test socketpair");

@@ -263,8 +263,8 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   the receiver's `displayUUID` and keeps its contacts apart from the built-in panel.
   The supported layout is the two-contact, 12-byte report in
   [carplay_touch.h](../kernel/carplay_touch.h). Reconnecting invalidates the old
-  producer. A late report or close cannot affect the new session. This input path
-  does not start CarPlay services or set up a receiver connection.
+  producer. A late report or close cannot affect the new session. The
+  [wireless display](#wireless-carplay-display) has a separate boot option.
 - **External keyboards.** Only connected keyboards publish HID services. The panel sends
   all eight slots on connection, including empty slots for devices unplugged during boot.
   On removal, held keys are released on the old queue before the service terminates.
@@ -568,9 +568,12 @@ initiate the channel. The original packets reach the guest unchanged.
 complete start-session message with a usable IPv4 peer and port can trigger
 `WifiNetworkSpecifier`. Android retains control of network consent.
 
-`WifiLink` places the peer IPv4 address and the nonzero session identifier
-in the last eight bytes of its status record. Both fields are zero for an
-ordinary connection. The kernel checks the link and restricts CarPlay to
+`WifiLink` announces a request with a zero peer and a nonzero request
+identifier in the last eight bytes of its status record. Android starts
+association only after the guest approves that identifier. Turning off
+guest Wi-Fi cancels a pending or active request. A usable network adds
+the peer IPv4 address. Both fields are zero for an ordinary connection.
+The kernel checks the link and restricts CarPlay to
 the negotiated peer. The sender passes a single TCP or UDP socket over
 `wifi.sock.bind` with a B byte and the little-endian session identifier.
 The app verifies the UID and session before binding the descriptor to the

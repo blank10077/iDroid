@@ -54,6 +54,7 @@ final class WifiLink {
 
     private static final int CMD_SCAN = 1;
     private static final int CMD_LEAVE_CARPLAY = 2;
+    private static final int CMD_APPROVE_CARPLAY = 3;
 
     private static final int MAX_SCAN_RESULTS = 64;
     private static final int MAX_SCAN_IE_BYTES = 512;
@@ -617,7 +618,12 @@ final class WifiLink {
         if (display != null) {
             b.put(display.peer);
             b.putInt(display.session);
-        } else b.putLong(0);
+        } else {
+            // Announce a pending request without exposing a peer or
+            // changing the current Android association.
+            b.putInt(0);
+            b.putInt(CarPlay.requestSession());
+        }
 
         synchronized (lock) {
             if (!started || reportSeq != seq) return;
@@ -753,6 +759,7 @@ final class WifiLink {
         int arg = b.getInt();
 
         if (op == CMD_LEAVE_CARPLAY) CarPlay.leave(arg);
+        if (op == CMD_APPROVE_CARPLAY) CarPlay.approve(arg);
         if (op == CMD_SCAN) {
             boolean startedScan = useHostPrivilege() && HostPrivilege.startWifiScan();
             if (!startedScan) {
@@ -810,7 +817,7 @@ final class WifiLink {
     private byte[] forDelivery(byte[] packet) {
         if (packet.length != 88) return packet;
         ByteBuffer b = ByteBuffer.wrap(packet).order(ByteOrder.LITTLE_ENDIAN);
-        if (b.getInt(0) != MAGIC || b.getInt(84) == 0 || allowDisplayIdentity()) return packet;
+        if (b.getInt(0) != MAGIC || b.getInt(80) == 0 || b.getInt(84) == 0 || allowDisplayIdentity()) return packet;
         byte[] copy = packet.clone();
         java.util.Arrays.fill(copy, 40, 72, (byte) 0);
         ByteBuffer.wrap(copy).order(ByteOrder.LITTLE_ENDIAN).putInt(36, FALLBACK_SSID.length);

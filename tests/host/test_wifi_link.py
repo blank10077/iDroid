@@ -23,6 +23,9 @@ STUBS.update({
         }
         static volatile Link display;
         static Link route() { return display; }
+        static volatile int pending;
+        static int requestSession() { return pending; }
+        static void approve(int generation) {}
         static void leave(int generation) {}
         static void stop() { display = null; }
     """,
@@ -340,6 +343,15 @@ public class WifiReplay {
             app.wm.level = -40;
             WifiLink.start(app);
             LocalSocket s = snapshot(true);
+            CarPlay.pending = 1234;
+            WifiLink.refresh();
+            ByteBuffer pending = report(s, true);
+            if (pending.getInt(80) != 0 || pending.getInt(84) != 1234)
+                throw new AssertionError("pending request must carry its generation without a peer");
+            CarPlay.pending = 0;
+            WifiLink.refresh();
+            if (report(s, true).getLong(80) != 0)
+                throw new AssertionError("cancelled request still on the wire");
             old.onLost(wifi);
             WifiLink.refresh();
             report(s, true);
