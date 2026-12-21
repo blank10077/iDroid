@@ -258,7 +258,12 @@ final class BluetoothLink {
             }
             if (msg[0] == 'P') {
                 synchronized (this) { peers.clear(); }
-                activity.runOnUiThread(() -> { if (!closed) pairing.audio.clear(); });
+                activity.runOnUiThread(() -> {
+                    if (!closed) {
+                        pairing.stopCarInquiry();
+                        pairing.audio.clear();
+                    }
+                });
                 if (scanner(activity) != null) return false;
                 if (request.hasInput()) {
                     requestAccess();
@@ -282,6 +287,7 @@ final class BluetoothLink {
                 le = peer;
             }
         }
+        if (explicit) activity.runOnUiThread(() -> { if (!closed) pairing.startCarInquiry(); });
         new Thread(() -> scan(peer, fds, explicit), explicit ? "bt-inquiry" : "ble-scan").start();
         return true;
     }
@@ -322,7 +328,7 @@ final class BluetoothLink {
     private void scan(LocalSocket peer, StructPollfd[] fds, boolean classicRequest) {
         try (LocalSocket owned = peer) {
             if (closed || Os.poll(fds, 0) != 0) return;
-            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing.audio);
+            if (classicRequest) BluetoothInquiry.scan(activity.getApplicationContext(), fds, inquiry, pairing);
             else scanLe(owned.getFileDescriptor(), fds);
         } catch (ErrnoException | IOException | RuntimeException e) {
             if (!closed) Log.w(TAG, "Bluetooth scan unavailable");

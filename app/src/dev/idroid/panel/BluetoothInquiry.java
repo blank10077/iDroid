@@ -57,9 +57,33 @@ final class BluetoothInquiry extends BroadcastReceiver {
     }
 
     static void scan(Context context, StructPollfd[] fds, BluetoothDiscovery inquiry,
-                     BluetoothDiscovery.AudioPeers<BluetoothDevice> audio) throws ErrnoException {
+                     BluetoothPairing pairing) throws ErrnoException {
         BluetoothAdapter adapter = BluetoothLink.adapter(context);
         if (adapter == null) return;
+        BluetoothDiscovery.AudioPeers<BluetoothDevice> audio = pairing.audio;
+        boolean localInquiry = Build.VERSION.SDK_INT >= 36 && Kernel.carPlayBluetooth();
+        if (localInquiry) {
+            // A secure inbound socket, like an already routed headset, is
+            // local to the panel and has no current over-the-air RSSI.
+            if (Os.poll(fds, 1280) != 0) return;
+            byte[] record = pairing.carRecord();
+            // Connecting the accessory can take several seconds after the
+            // SDP listener comes up. Stay inside this foreground inquiry,
+            // observing cancellation throughout the wait.
+            long until = SystemClock.elapsedRealtime() + 5000;
+            while (record == null && SystemClock.elapsedRealtime() < until) {
+                if (Os.poll(fds, 160) != 0) return;
+                record = pairing.carRecord();
+            }
+            if (record != null) {
+                try {
+                    if (Os.poll(fds, 0) == 0 && Os.write(fds[0].fd, record, 0, record.length) == record.length) {
+                        audio.route(record, SystemClock.elapsedRealtime());
+                    }
+                } catch (IOException ignored) { }
+                return;
+            }
+        }
         if (Build.VERSION.SDK_INT >= 37 && adapter.getProfileConnectionState(BluetoothProfile.A2DP)
                 == BluetoothProfile.STATE_CONNECTED) {
             // A headset already playing through Android is normally no
@@ -68,7 +92,7 @@ final class BluetoothInquiry extends BroadcastReceiver {
             // Settings can miss an immediate local result on its first
             // visit after boot. Allow one inquiry interval for the guest
             // to subscribe. An exit or cancellation interrupts this wait.
-            if (Os.poll(fds, 1280) != 0) return;
+            if (!localInquiry && Os.poll(fds, 1280) != 0) return;
             BluetoothDevice device = BluetoothOutput.active(context, adapter);
             BluetoothClass cls = device == null ? null : device.getBluetoothClass();
             if (cls == null || cls.getMajorDeviceClass() != BluetoothClass.Device.Major.AUDIO_VIDEO) return;

@@ -23,6 +23,7 @@ final class BluetoothSink {
     private final Output output;
     private final Channel[] channels;
     private final BluetoothRfcomm rfcomm;
+    private final boolean audio;
     private int identifier;
     private byte[] configuration;
     private boolean opened, streaming;
@@ -33,6 +34,11 @@ final class BluetoothSink {
     BluetoothSink(Output output) { this(output, null); }
 
     BluetoothSink(Output output, BluetoothRfcomm.Factory accessory) {
+        this(output, accessory, true);
+    }
+
+    BluetoothSink(Output output, BluetoothRfcomm.Factory accessory, boolean audio) {
+        this.audio = audio;
         this.output = output;
         channels = new Channel[accessory == null ? 3 : 4];
         for (int i = 0; i < channels.length; ++i) channels[i] = new Channel(SDP + i);
@@ -115,7 +121,7 @@ final class BluetoothSink {
         int result = 0;
         boolean serial = psm == 3 && rfcomm != null;
         Channel ch = channel(psm == 1 ? SDP : serial ? RFCOMM : opened ? MEDIA : SIGNAL);
-        if (psm != 1 && psm != 0x19 && !serial) result = 2; // PSM not supported
+        if (psm != 1 && !(audio && psm == 0x19) && !serial) result = 2; // PSM not supported
         else if (remote < 0x40) result = 6;
         else {
             if (ch.remote != 0) result = 4;
@@ -195,12 +201,36 @@ final class BluetoothSink {
     // different UUID. Only advertise the accessory end of the connection.
     private static final byte[] ACCESSORY_UUID = bytes(
             0,0,0,0, 0xde,0xca,0xfa,0xde, 0xde,0xca,0xde,0xaf, 0xde,0xca,0xca,0xff);
-    private static final byte[] ACCESSORY = append(append(bytes(
-            9,0,0, 10,0,1,0,2,
-            9,0,1, 0x35,17,0x1c), ACCESSORY_UUID), bytes(
-            9,0,4, 0x35,12, 0x35,3,0x19,1,0, 0x35,5,0x19,0,3,8,1,
-            9,0,5, 0x35,3,0x19,0x10,2,
-            9,1,0, 0x25,12, 'W','i','r','e','l','e','s','s',' ','i','A','P'));
+    private static final byte[][] ACCESSORY = {
+            bytes(9,0,0, 10,0,1,0,2),
+            append(bytes(9,0,1, 0x35,17,0x1c), ACCESSORY_UUID),
+            bytes(9,0,4, 0x35,12, 0x35,3,0x19,1,0, 0x35,5,0x19,0,3,8,1),
+            bytes(9,0,5, 0x35,3,0x19,0x10,2),
+            bytes(9,1,0, 0x25,12, 'W','i','r','e','l','e','s','s',' ','i','A','P')
+    };
+
+    // The guest may read just ProtocolDescriptorList instead of all
+    // attributes. Match individual uint16 IDs and ordered uint32 ranges.
+    private static byte[] accessoryAttributes(byte[] request, int start) {
+        int end = request.length - 1;
+        if (start + 2 >= end || request[start] != 0x35 || (request[start + 1] & 255) != end - start - 2
+                || request[end] != 0) return null;
+        byte[] record = bytes();
+        int previous = -1;
+        for (int i = start + 2; i < end; ) {
+            int kind = request[i++];
+            if ((kind != 9 && kind != 10) || end - i < (kind == 9 ? 2 : 4)) return null;
+            int lo = be(request, i), hi = kind == 9 ? lo : be(request, i + 2);
+            if (lo <= previous || hi < lo) return null;
+            previous = hi;
+            i += kind == 9 ? 2 : 4;
+            for (byte[] attribute : ACCESSORY) {
+                int id = be(attribute, 1);
+                if (lo <= id && id <= hi) record = append(record, attribute);
+            }
+        }
+        return sequence(record);
+    }
 
     private static byte[] sequence(byte[] data) {
         return append(bytes(0x35, data.length), data);
@@ -226,13 +256,17 @@ final class BluetoothSink {
     // range. Also handle the combined search/attribute query for iAP2.
     private byte[] service(byte[] p, int mtu) throws IOException {
         require(p.length >= 5 && be(p, 3) == p.length - 5);
-        if (p[0] == 4 && fullRange(p, 11)) {
+        if (p[0] == 4 && p.length >= 11) {
             if (be(p, 9) < 7 || (rfcomm == null && be(p, 9) < RECORD.length + 2))
                 return response(p, 1, bytes(0,3));
+            if (rfcomm != null && be(p, 5) == 1 && be(p, 7) == 2) {
+                byte[] list = accessoryAttributes(p, 11);
+                return list == null ? response(p, 1, bytes(0,3)) : attributes(p, 5, list, be(p, 9), mtu);
+            }
+            if (!fullRange(p, 11)) return response(p, 1, bytes(0,3));
             if (be(p, 5) == 1) {
                 int handle = be(p, 7);
-                if (handle == 1) return attributes(p, 5, sequence(RECORD), be(p, 9), mtu);
-                if (handle == 2 && rfcomm != null) return attributes(p, 5, sequence(ACCESSORY), be(p, 9), mtu);
+                if (handle == 1 && audio) return attributes(p, 5, sequence(RECORD), be(p, 9), mtu);
             }
             return response(p, 1, bytes(0,2)); // invalid handle
         }
@@ -243,7 +277,7 @@ final class BluetoothSink {
             if (end == 10 && p[7] == 0x19) {
                 int uuid = be(p, 8);
                 boolean both = uuid == 0x100 || uuid == 0x1002;
-                audio = both || uuid == 0x110b || uuid == 0x110d || uuid == 0x19;
+                audio = this.audio && (both || uuid == 0x110b || uuid == 0x110d || uuid == 0x19);
                 accessory = rfcomm != null && (both || uuid == 3);
             } else if (rfcomm != null && end == 24 && p.length >= 27 && p[7] == 0x1c) {
                 accessory = Arrays.equals(Arrays.copyOfRange(p, 8, end), ACCESSORY_UUID);
@@ -255,9 +289,13 @@ final class BluetoothSink {
                 if (audio || accessory) return response(p, 3, bytes(0,1,0,1, 0,1,0,audio ? 1 : 2, 0));
                 return response(p, 3, bytes(0,0,0,0,0));
             }
-            if (!search && limit >= 7 && fullRange(p, end + 2)) {
+            if (!search && limit >= 7 && ((!audio && accessory) || fullRange(p, end + 2))) {
                 byte[] records = audio ? sequence(RECORD) : bytes();
-                if (accessory) records = append(records, sequence(ACCESSORY));
+                if (accessory) {
+                    byte[] list = accessoryAttributes(p, end + 2);
+                    if (list == null) return response(p, 1, bytes(0,3));
+                    records = append(records, list);
+                }
                 return attributes(p, 7, sequence(records), limit, mtu);
             }
         }

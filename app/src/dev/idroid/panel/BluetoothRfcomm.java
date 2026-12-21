@@ -3,8 +3,10 @@
 package dev.idroid.panel;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.util.ArrayDeque;
 import java.util.Arrays;
+import java.util.concurrent.ArrayBlockingQueue;
 
 /**
  * Guest-initiated iAP2 on RFCOMM server channel 1. Frame layout, FCS and
@@ -32,6 +34,44 @@ final class BluetoothRfcomm {
         // Return a new endpoint for each connection. An IOException refuses
         // just this DLCI, leaving the ACL link and audio sink available.
         Accessory open(GuestPort toGuest) throws IOException;
+    }
+
+    // BluetoothSocket reads block. Hand complete chunks and finally EOF
+    // to the sink thread, including if the accessory disconnects while
+    // the guest is idle. A stalled consumer cannot grow this queue.
+    static final class Reader implements Runnable {
+        private final InputStream input;
+        private final GuestPort port;
+        private final ArrayBlockingQueue<byte[]> chunks = new ArrayBlockingQueue<>(32);
+        private volatile boolean eof;
+        private boolean notified;
+
+        Reader(InputStream input, GuestPort port) {
+            this.input = input;
+            this.port = port;
+        }
+
+        @Override public void run() {
+            byte[] buf = new byte[1024];
+            try {
+                for (int n; (n = input.read(buf)) > 0; )
+                    if (!chunks.offer(Arrays.copyOf(buf, n))) break;
+            } catch (IOException | RuntimeException ignored) {
+            } finally {
+                eof = true;
+            }
+        }
+
+        void pump() throws IOException {
+            if (notified) return;
+            boolean ended = eof;
+            byte[] data;
+            for (int i = 0; i < 32 && (data = chunks.poll()) != null; ++i) port.send(data);
+            if (ended && chunks.isEmpty()) {
+                notified = true;
+                port.disconnected();
+            }
+        }
     }
 
     private static final int DLCI = 2;  // channel 1, opened by the initiator
