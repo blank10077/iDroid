@@ -514,6 +514,17 @@ its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 There is no call audio, microphone, AVRCP or LE Audio support.
 
+`BluetoothSink` can also model the accessory end of Wireless iAP2 for
+CarPlay. When supplied an accessory factory it answers guest SDP queries
+for a second service and accepts a guest-initiated, credit-based RFCOMM
+connection on server channel 1. Each connection owns a separate byte
+stream. The sink and its callbacks run on one thread. Readers must post
+data to that thread with the sender they received on open. Closing a
+connection invalidates its sender and discards its pending bytes.
+The Android media route supplies no factory and advertises only
+the audio sink. `BluetoothSinkTest` exercises both configurations using
+in-memory packets. Connecting a physical head unit remains separate work.
+
 #### Low energy discovery
 
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
