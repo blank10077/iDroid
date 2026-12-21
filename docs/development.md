@@ -233,6 +233,14 @@ host scripts. To add a new patch to the shared cache:
   `/System/Library/xpc/launchd.plist`. A plist dropped into `LaunchDaemons` is ignored. To
   add a permanent iDroid daemon, use `fwprep job`; to inject a temporary job for one test
   boot, see `scripts/test-audio.sh`.
+- **CarPlay jobs for a development boot.** To exercise the iPhone's CarPlay
+  services, run `fwprep job -root DIR -carplay` on a stopped root before
+  starting launchd directly. Include any other flags for that boot. The command
+  restores `carkitd` and `caraccessoryd` from the saved job cache and keeps
+  their Mach services available on demand. A subsequent `fwprep job` without
+  the option, including the app's normal boot preparation, removes them unless
+  a package still requests them. This option prepares jobs only. Connecting to
+  a receiver also requires the Bluetooth, network and display transports.
 - **Launch daemons of packages (experimental):** with the Sileo setting on, the app runs
   `fwprep job -packages`, which copies the jobs packages have put in
   `/var/jb/Library/LaunchDaemons/*.plist` into that cache (`tools/fwprep/pkgjobs.go`), under
