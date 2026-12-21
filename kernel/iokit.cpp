@@ -4587,7 +4587,6 @@ struct ButtonReports {
   ButtonReport pending[32];
   hostlink::DeviceInfo display;
   carplay::TouchQueue touches;
-  int32_t producer_pid;  // guest PID, protected along with touches by lock
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
@@ -5009,24 +5008,17 @@ int32_t create_car_touch(Connection& cn, const Value& props, const Value& descri
   if (auto* v = props.get("VendorID"); v && v->t == Value::kNumber) display.vendor = v->num;
   if (auto* v = props.get("ProductID"); v && v->t == Value::kNumber) display.product = v->num;
   shm::Hold hold(g_buttons->lock);
-  cn.car_source = g_buttons->touches.attach();
-  g_buttons->producer_pid = proc::self_pid();
+  cn.car_source = g_buttons->touches.attach(proc::self_pid());
   g_buttons->display = display;
   shm::wake_all(&g_buttons->changed);
   return 0;
-}
-
-void detach_car_touch_locked(int source) {
-  if (!g_buttons->touches.detach(source)) return;
-  g_buttons->producer_pid = 0;
-  shm::wake_all(&g_buttons->changed);
 }
 
 void close_user_device(Connection& cn) {
   cn.home_button = false;
   if (!cn.car_source) return;
   shm::Hold hold(g_buttons->lock);
-  detach_car_touch_locked(cn.car_source);
+  g_buttons->touches.detach(cn.car_source, [] { shm::wake_all(&g_buttons->changed); });
   cn.car_source = 0;
 }
 
@@ -5158,7 +5150,7 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 void release_process(int32_t pid) {
   if (!g_buttons || pid <= 0) return;
   shm::Hold hold(g_buttons->lock);
-  if (g_buttons->producer_pid == pid) detach_car_touch_locked(g_buttons->touches.source);
+  g_buttons->touches.release_process(pid, [] { shm::wake_all(&g_buttons->changed); });
 }
 
 void init_input() {

@@ -29,6 +29,7 @@
 
 #include "../../kernel/aks.h"
 #include "../../kernel/battery.h"
+#include "../../kernel/carplay_touch.h"
 #include "../../kernel/commpage.h"
 #include "../../kernel/gpu.h"
 #include "../../kernel/hostlink.h"
@@ -993,6 +994,50 @@ static void test_carplay_touch() {
   expect("close display producer", hid_request(2816, mig::Kobj::kIoConnect, second).ret, 0);
   expect("closed producer cannot send", report(second), no_device);
   g_exe_path[0] = 0;
+}
+
+// Stop a producer after it cleared the source but before the wake. A
+// reader already waiting on this word gets no further input to wake it.
+static void test_interrupted_carplay_detach() {
+  struct Shared {
+    shm::Lock lock;
+    carplay::TouchQueue queue;
+    std::atomic<uint32_t> ready, changed;
+  };
+  auto* s = shm::make<Shared>();
+  const int32_t owner = proc::self_pid();
+  const int source = s->queue.attach(owner);
+  pid_t child = fork();
+  if (child < 0) { expect("fork display producer", 0, 1); return; }
+  if (child == 0) {
+    shm::reset_after_fork();
+    if (!shm::wait(&s->ready, 0, 5'000'000'000)) _exit(1);
+    shm::Hold hold(s->lock);
+    s->queue.detach(source, [] { _exit(42); });
+    _exit(2);
+  }
+
+  bool notified = false;
+  std::thread reader([&] {
+    shm::wake_all(&s->ready);
+    while (!s->changed.load())
+      if (!shm::wait(&s->changed, 0, 5'000'000'000)) return;
+    notified = !s->queue.source;
+  });
+  int status;
+  expect("producer stopped at display wake", waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 42, 1);
+  {
+    shm::Hold hold(s->lock);  // recover the producer's abandoned lock
+    auto wake = [&] { shm::wake_all(&s->changed); };
+    expect("source cleared before interruption", s->queue.source, 0);
+    expect("unrelated cleanup leaves wake pending", s->queue.release_process(owner + 1, wake), 0);
+    expect("reaper completes interrupted detach", s->queue.release_process(owner, wake), 1);
+    expect("second reap has no work", s->queue.release_process(owner, wake), 0);
+  }
+  reader.join();
+  expect("live display reader receives one detach", notified && s->changed.load() == 1, 1);
+  shm::free(s);
 }
 
 static void test_scaler_host_fallbacks() {
@@ -2274,6 +2319,7 @@ int main() {
 
   test_touch_startup();
   test_carplay_touch();
+  test_interrupted_carplay_detach();
   test_keystore();
   test_aks_ref_key_dispatch();
 
