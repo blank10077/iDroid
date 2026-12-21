@@ -42,7 +42,7 @@ final class CarPlay {
     private final Context app;
     private final ConnectivityManager cm;
     private final Handler main = new Handler(Looper.getMainLooper());
-    private Request request; // main handler only
+    private volatile Request request; // written only on the main handler
     private volatile Link link;
     private LocalSocket bound;
     private LocalServerSocket server;
@@ -96,11 +96,47 @@ final class CarPlay {
     static BluetoothHandoff.Target handoffTarget() {
         CarPlay owner = current;
         if (owner == null) return null;
-        return (ssid, passphrase, host, port) -> {
-            if (current != owner || port < 1 || port > 65535) return;
-            byte[] peer = CarPlayRoute.ipv4(host);
-            if (peer != null) owner.main.post(() -> owner.join(ssid, passphrase, peer));
+        return new BluetoothHandoff.Target() {
+            private boolean used;
+
+            @Override public void handoff(String ssid, String passphrase, String host, int port) {
+                if (used || current != owner || port < 1 || port > 65535) return;
+                byte[] peer = CarPlayRoute.ipv4(host);
+                if (peer == null) return;
+                used = true; // a retry after guest power-off requires another selection
+                owner.main.post(() -> owner.join(ssid, passphrase, peer));
+            }
         };
+    }
+
+    static int requestSession() {
+        CarPlay owner = current;
+        Request req = owner == null ? null : owner.request;
+        return req != null && req.active() ? req.session : 0;
+    }
+
+    // The guest must know which request to cancel before Android can
+    // associate. Delayed or repeated grants cannot start another request.
+    static void approve(int session) {
+        CarPlay owner = current;
+        if (owner == null) return;
+        owner.main.post(() -> {
+            Request req = owner.request;
+            if (req == null || !req.active() || req.session != session || req.pending == null) return;
+            if (owner.vpnActive()) {
+                owner.release(req);
+                return;
+            }
+            NetworkRequest pending = req.pending;
+            req.pending = null;
+            try {
+                owner.cm.requestNetwork(pending, req, owner.main, 45000);
+                Log.i(TAG, "Requested head unit Wi-Fi");
+            } catch (RuntimeException failure) {
+                Log.w(TAG, "Unable to request head unit Wi-Fi");
+                owner.release(req);
+            }
+        });
     }
 
     static void leave(int session) {
@@ -142,7 +178,6 @@ final class CarPlay {
                 || passphrase == null || passphrase.length() < 8 || passphrase.length() > 63) return;
         if (request != null && request.ssid.equals(ssid) && Arrays.equals(request.peer, peer)) return;
         release(request);
-        Request next = new Request(ssid, peer);
         try {
             WifiNetworkSpecifier spec = new WifiNetworkSpecifier.Builder()
                     .setSsid(ssid).setWpa2Passphrase(passphrase).build();
@@ -152,14 +187,14 @@ final class CarPlay {
                     .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                     .setNetworkSpecifier(spec).build();
             if (!startServer()) return;
+            Request next = new Request(ssid, peer, req);
             request = next;
-            cm.requestNetwork(req, next, main, 45000);
             next.waitForAddress();
-            Log.i(TAG, "Requested head unit Wi-Fi");
+            WifiLink.refresh();
         } catch (RuntimeException | IOException failure) {
             // Framework exception messages can contain the network specifier.
             Log.w(TAG, "Unable to request head unit Wi-Fi");
-            release(next);
+            release(request);
         }
     }
 
@@ -168,7 +203,10 @@ final class CarPlay {
         main.removeCallbacks(expected.expiry);
         request = null;
         link = null;
-        try { cm.unregisterNetworkCallback(expected); } catch (RuntimeException ignored) { }
+        if (expected.pending == null) {
+            try { cm.unregisterNetworkCallback(expected); } catch (RuntimeException ignored) { }
+        }
+        expected.pending = null;
         if (current == this) WifiLink.refresh();
     }
 
@@ -178,7 +216,8 @@ final class CarPlay {
         Network network;
         NetworkCapabilities caps;
         LinkProperties props;
-        int session;
+        final int session;
+        NetworkRequest pending;
         private final Runnable expiry = () -> release(this);
         private boolean waiting;
 
@@ -190,8 +229,11 @@ final class CarPlay {
             main.postDelayed(expiry, 45000);
         }
 
-        Request(String ssid, byte[] peer) {
+        Request(String ssid, byte[] peer, NetworkRequest pending) {
             super(ConnectivityManager.NetworkCallback.FLAG_INCLUDE_LOCATION_INFO);
+            if (++sequence == 0) ++sequence;
+            session = sequence;
+            this.pending = pending;
             this.ssid = ssid;
             this.peer = peer;
         }
@@ -200,16 +242,14 @@ final class CarPlay {
 
         @Override public void onAvailable(Network n) {
             if (!active() || n.equals(network)) return;
-            network = n;
-            caps = null;
-            props = null;
-            if (++sequence == 0) ++sequence;
-            session = sequence;
-            waitForAddress();
-            if (link != null) {
-                link = null;
-                WifiLink.refresh();
+            if (network != null) {
+                // A network replacement needs a new session. Never carry
+                // a binding or a delayed approval across the two handles.
+                release(this);
+                return;
             }
+            network = n;
+            waitForAddress();
         }
 
         @Override public void onLinkPropertiesChanged(Network n, LinkProperties p) {

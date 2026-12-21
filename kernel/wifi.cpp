@@ -37,6 +37,7 @@
 namespace idroid {
 extern bool g_carplay;
 extern char g_exe_path[1024];
+namespace trap { int carplay_socket_alias(int closing, dev_t dev, ino_t ino); }
 }
 
 namespace idroid::wifi {
@@ -972,13 +973,14 @@ Sys handle_set_a80211(const A80211Req& req) {
       {
         shm::Hold hold(g_shared->lock);
         const Report prev = effective_report_locked();
-        if (!on) {
-          if (auto link = carplay_locked()) {
-            g_shared->revoked_session = link.session;
-            ++g_shared->carplay_epoch;
-            enqueue_command_locked(kCmdLeaveCarPlay, link.session);
-            leave = true;
-          }
+        // A request owns a session before Android starts associating.
+        // Power-off cancels it even if DHCP has not supplied an address.
+        const uint32_t session = g_shared->report.carplay_session;
+        if (!on && session && session != g_shared->revoked_session) {
+          g_shared->revoked_session = session;
+          ++g_shared->carplay_epoch;
+          enqueue_command_locked(kCmdLeaveCarPlay, session);
+          leave = true;
         }
         g_shared->guest_off = !on;
         const Report now = effective_report_locked();
@@ -1115,14 +1117,14 @@ static void* watch_carplay(void*) {
 }
 
 bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
+  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || vpn_route()) return false;
+  std::lock_guard<std::mutex> hold(g_kev_lock);
   struct stat st{};
-  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || vpn_route() ||
-      fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return false;
+  if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return false;
   if (pinned >= 0) {
     struct stat expected{};
     if (fstat(pinned, &expected) || expected.st_dev != st.st_dev || expected.st_ino != st.st_ino) return false;
   }
-  std::lock_guard<std::mutex> hold(g_kev_lock);
   if (carplay_link() != link) return false;
   if (!g_scoped_watching) {
     pthread_t watcher;
@@ -1276,6 +1278,7 @@ void report(const Report& r) {
   uint32_t eff_addr = 0, eff_mask = 0;
   trap::net_en0_ipv4(&eff_addr, &eff_mask);
   const bool block = r.carplay_session && (!g_carplay || !identity::phone() || vpn_route());
+  bool reply = false;
   bool first = false;
   bool notify_events = false;
   {
@@ -1286,6 +1289,22 @@ void report(const Report& r) {
     uint32_t prev_eff_mask = g_shared->effective_ipv4_mask;
 
     const auto previous = carplay_locked();
+    const uint32_t prior = g_shared->report.carplay_session;
+    if (r.carplay_session && g_carplay && g_shared->client_connected) {
+      // The panel publishes a zero peer before requesting a network.
+      // Serializing the grant and POWER under the same lock orders a
+      // racing leave after the grant, even if callbacks arrive late.
+      if (block || g_shared->guest_off || r.carplay_session == g_shared->revoked_session) {
+        if (prior != r.carplay_session || g_shared->revoked_session != r.carplay_session) {
+          enqueue_command_locked(kCmdLeaveCarPlay, r.carplay_session);
+          reply = true;
+        }
+        g_shared->revoked_session = r.carplay_session;
+      } else if (!r.carplay_peer && r.carplay_session != prior) {
+        enqueue_command_locked(kCmdApproveCarPlay, r.carplay_session);
+        reply = true;
+      }
+    }
     g_shared->report = r;
     if (block || !g_shared->client_connected) {
       g_shared->report.carplay_peer = 0;
@@ -1307,6 +1326,7 @@ void report(const Report& r) {
   shm::futex_wake_all(&g_shared->generation);
   if (notify_events) shm::futex_wake_all(&g_shared->event_seq);
 
+  if (reply) shm::futex_wake_all(&g_shared->cmd_wake_gen);
   if (first || notify_events) {
     // This log is shared in bug reports. Keep network names and addresses out of it.
     logf("ikernel: wifi: %s, %s, sec=%u, rssi=%d dBm, freq=%u MHz, %u Mbps, en0 IPv4=%s",
@@ -1404,7 +1424,9 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
 
 void on_fd_closed(int fd) {
   std::lock_guard<std::mutex> hold(g_kev_lock);
-  std::erase_if(g_scoped, [fd](const ScopedSocket& s) { return s.fd == fd; });
+  for (auto& s : g_scoped)
+    if (s.fd == fd) s.fd = trap::carplay_socket_alias(fd, s.dev, s.ino);
+  std::erase_if(g_scoped, [](const ScopedSocket& s) { return s.fd < 0; });
   std::erase_if(g_kev_sockets, [&](const KevSocket& s) {
     if (s.guest_fd != fd) return false;
     close(s.write_fd);

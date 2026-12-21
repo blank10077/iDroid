@@ -49,7 +49,7 @@ struct Report {
   uint8_t security;     // Security enum value (0 = unknown)
   uint8_t reserved0;    // padding for 4-byte alignment
   uint32_t carplay_peer;     // negotiated IPv4 peer, zero outside a CarPlay session
-  uint32_t carplay_session;  // nonzero Network generation, little endian
+  uint32_t carplay_session;  // request generation, little endian. Zero peer while awaiting IPv4.
 };
 static_assert(sizeof(Report) == 84 && offsetof(Report, carplay_peer) == 76);
 
@@ -87,6 +87,7 @@ enum CommandOp : uint32_t {
   kCmdNone = 0,
   kCmdScan = 1,
   kCmdLeaveCarPlay = 2,
+  kCmdApproveCarPlay = 3,
 };
 
 // Fixed-size server-to-client control command sent over --wifi-socket.
@@ -94,7 +95,7 @@ struct Command {
   uint32_t magic;  // kCommandMagic ('IDWC')
   uint32_t seq;    // monotonic command sequence (> 0)
   uint32_t op;     // CommandOp
-  uint32_t arg;    // session for kCmdLeaveCarPlay, otherwise zero
+  uint32_t arg;    // request generation for CarPlay commands, otherwise zero
 };
 static_assert(sizeof(Command) == 16);
 

@@ -93,6 +93,7 @@ Sys sysctlbyname(Ctx& c, const uint64_t* a);
 Sys proc_info(Ctx& c, const uint64_t* a);
 Sys proc_info_extended_id(Ctx& c, const uint64_t* a);
 bool net_call(int n, const uint64_t* a, Sys* out);
+bool stale_carplay_socket(int fd);
 int net_lo_closing(int fd);
 void net_lo_closed(int port);
 bool local_dgram(int fd);
@@ -2882,6 +2883,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_write: case B_write_nocancel: case B_guarded_write_np: {
       int fd = static_cast<int>(a[0]);
       if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+      if (g_carplay && stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
       bool guarded = n == B_guarded_write_np;
       const uint64_t* args = a + (guarded ? 2 : 1);  // skip guard*
       void* buf = gp<void>(args[0]);
@@ -2948,6 +2950,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_writev: case B_writev_nocancel: case B_guarded_writev_np: {
       int fd = static_cast<int>(a[0]);
       if (torch::is_inherited_writable(fd)) return Sys::fail(d::EPERM_);
+      if (g_carplay && stale_carplay_socket(fd)) return Sys::fail(d::err(ENETUNREACH));
       bool guarded = n == B_guarded_writev_np;
       const uint64_t* args = a + (guarded ? 2 : 1);
       auto* v = gp<iovec>(args[0]);
