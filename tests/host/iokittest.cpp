@@ -942,9 +942,50 @@ static void test_carplay_touch() {
   expect("rejected create cannot send", report(first), no_device);
   expect("create display touchscreen", create(first, descriptor), 0);
   expect("report before RegisterService", report(first), 0);
+  // A real reader lives in a separate process. Let it exit while the
+  // service is visible, then remove the producer before a new reader starts.
+  auto reader_sees = [](bool attached) {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, display;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(display, "<dict><key>displayUUID</key><string>12345678-9abc-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while ((ask_port(2873, mig::Kobj::kIoMain, 0, display) != ~0ull) != attached) usleep(1000);
+      _exit(0);
+    }
+    int status;
+    return pid > 0 && waitpid(pid, &status, 0) == pid && status == 0;
+  };
+  expect("first reader publishes display", reader_sees(true), 1);
+  iokit::release_process(proc::self_pid() + 1);
+  expect("unrelated exit leaves display attached", report(first), 0);
+  iokit::release_process(proc::self_pid());
+  expect("dead producer loses report access", report(first), no_device);
+  expect("new reader retires disconnected display", reader_sees(false), 1);
   expect("terminate touchscreen", call_method(first, 1, {}, nullptr, 0, 0).ret, 0);
   expect("terminated touchscreen cannot send", report(first), no_device);
-  expect("recreate touchscreen", create(first, descriptor), 0);
+  // Two threads race to reuse the same terminated client. Only one
+  // Create may win; the other must see the already active source.
+  std::atomic<int> ready{0};
+  int32_t result[2];
+  auto reuse = [&](int slot) {
+    ++ready;
+    while (ready.load() < 2) sched_yield();
+    result[slot] = create(first, descriptor);
+  };
+  std::thread concurrent(reuse, 0);
+  reuse(1);
+  concurrent.join();
+  constexpr int32_t exclusive = static_cast<int32_t>(0xe00002c5);
+  expect("one concurrent Create on one client",
+         (!result[0] && result[1] == exclusive) || (!result[1] && result[0] == exclusive), 1);
   expect("replace touchscreen on a new connection", create(second, descriptor), 0);
   expect("replaced touchscreen cannot send", report(first), no_device);
   expect("close old producer", hid_request(2816, mig::Kobj::kIoConnect, first).ret, 0);
@@ -2118,7 +2159,7 @@ int main() {
       {"id", Val(1)},
       {"planes", Val(3)},
       {"props", Val::dictOf({})},
-      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk})},
+      {"children", Val::arrOf({service, mouse, pad, hid_node("pointer", 3, 1, 2), hid_node("touchscreen", 4, 0xD, 4), fb, camera, powerSource, platform, dtRoot, surfaceRoot, keystore, resources, scaler, hid_node("compassmotion", 20, 0xFF0C, 0x04), hid_node("compassmotionaccessory", 21, 0xFF0C, 0x08), physicalDisk, hid_node("buttons", 22, 0x0C, 1)})},
   });
   std::string registry = std::string("\xd3\x00\x00\x00", 4);
   encode(rootVal, true, registry);

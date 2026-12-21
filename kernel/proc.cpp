@@ -382,9 +382,16 @@ void release_slot(Proc& p) {
   p.cleanup_pending = false;
 }
 
+// Shared resources belong to the guest PID, not the reusable host PID
+// or task slot. A reaper repeats this cleanup if a process died in it.
+void release_process_state(int32_t pid) {
+  sysv_sem::release(pid);
+  iokit::release_process(pid);
+}
+
 void finish_cleanup(int slot, int task, int32_t pid) {
   // A reaping parent must see SEM_UNDO even if task destruction is deferred.
-  sysv_sem::release(pid);
+  release_process_state(pid);
   if (g_self != 0) {
     int32_t lost_initial = 0;
     Wakes w;  // the initial process's EVFILT_PROC watchers, if this finds it gone
@@ -402,7 +409,7 @@ void finish_cleanup(int slot, int task, int32_t pid) {
         return;
       }
     }
-    if (lost_initial) sysv_sem::release(lost_initial);
+    if (lost_initial) release_process_state(lost_initial);
     w.send();
   }
   // Serialize the handoff with in-flight cleanup and with other survivors.
@@ -1643,7 +1650,7 @@ void on_exit(int status) {
         handoff.bump();
       }
     }
-    if (lost_initial) sysv_sem::release(lost_initial);
+    if (lost_initial) release_process_state(lost_initial);
     for (int k = 0; k < count; ++k)
       finish_cleanup(pending[k].slot, pending[k].task, pending[k].pid);
     if (task >= 0) ipc::task_destroy(task, self().pid);
@@ -1653,7 +1660,7 @@ void on_exit(int status) {
   // Finish them before parking siblings that may still own those locks.
   shm::quiesce_others();
   // A sibling blocked in semop must not consume an adjustment as we exit.
-  if (g) sysv_sem::release(self_pid());
+  if (g) release_process_state(self_pid());
   if (g && g_self != 0) {
     Wakes w;
     {
