@@ -558,6 +558,31 @@ reader hands data and EOF to the sink thread. Closing the channel,
 losing focus or ending the boot retires the stream. `BluetoothSinkTest`
 exercises the protocol and reader with in-memory packets.
 
+#### Wireless CarPlay display
+
+The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
+handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
+the serial-only sink can also query the guest's advertised iAP service and
+initiate the channel. The original packets reach the guest unchanged.
+`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. Only a
+complete start-session message with a usable IPv4 peer and port can trigger
+`WifiNetworkSpecifier`. Android retains control of network consent.
+
+`WifiLink` places the peer IPv4 address and the nonzero session identifier
+in the last eight bytes of its status record. Both fields are zero for an
+ordinary connection. The kernel checks the link and restricts CarPlay to
+the negotiated peer. The sender passes a single TCP or UDP socket over
+`wifi.sock.bind` with a B byte and the little-endian session identifier.
+The app verifies the UID and session before binding the descriptor to the
+selected Android network. The sender checks the reply before using it.
+The normal default network remains under Android's control. The mDNS
+responder chooses its source per datagram.
+
+The option also restores the phone's CarPlay launch jobs through
+`fwprep job -carplay`. The display plug-in is available to `airplayd`
+on this boot. The phone's separate HEVC mirroring and camera paths
+continue to use their existing devices.
+
 #### Low energy discovery
 
 To test, use an iOS app with `NSBluetoothAlwaysUsageDescription`, allow
@@ -744,6 +769,7 @@ and malformed names. A standalone guest does not run the system daemons.
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
+| `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) AVC display encoder (`scripts/build-ftvc.sh --integrated`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |

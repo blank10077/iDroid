@@ -50,6 +50,7 @@
 #include "../../kernel/tcp_endpoints.h"
 #include "../../kernel/trap.h"
 #include "../../kernel/vm.h"
+#include "../../kernel/wifi.h"
 
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
@@ -108,6 +109,16 @@ bool is_inherited_writable(int) { return false; }
 bool is_writable_fd(int) { return false; }
 }  // namespace torch
 namespace wifi {
+CarPlayLink active;
+int binds;
+BindResult bind_result;
+bool allow_watch = true;
+CarPlayLink carplay_link() { return active; }
+BindResult bind_carplay_socket(int, const CarPlayLink& link) {
+  ++binds;
+  return active == link ? bind_result : BindResult::kNotSent;
+}
+bool watch_carplay_socket(int, const CarPlayLink& link, int) { return allow_watch && active == link; }
 bool enabled() { return false; }
 int open_kev_socket() { return -1; }
 void on_fd_closed(int) {}
@@ -247,6 +258,100 @@ static void darwin_in(size_t off, uint16_t port, uint32_t addr) {
 static bool readable(int fd, int ms = 0) {
   pollfd p{fd, POLLIN, 0};
   return poll(&p, 1, ms) == 1 && (p.revents & POLLIN);
+}
+
+// Simulate Network.bindSocket with loopback only. No test traffic leaves
+// the machine. The real Wi-Fi link rejects loopback addresses (wifitest).
+static void carplay_callbacks() {
+  auto close_socket = [](int fd) {
+    trap::net_fd_closed(fd);
+    close(fd);
+  };
+  auto open = [](int type) { return static_cast<int>(call(B_socket, {2, uint64_t(type), 0}).v0); };
+  auto bind_zero = [](int fd) {
+    darwin_in(kAddr, 0, 0);
+    return call(B_bind, {uint64_t(fd), G(kAddr), 16});
+  };
+  const uint32_t ip = htonl(INADDR_LOOPBACK);
+  wifi::active = {ip, htonl(0xff000000), ip, 7, 1};
+  int ordinary = open(SOCK_STREAM);
+  check("other service cannot bind to the display", !bind_zero(ordinary).err && !wifi::binds);
+  close_socket(ordinary);
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+  const int unreachable = darwin::err(ENETUNREACH);
+  for (bool acknowledged : {false, true}) {
+    wifi::bind_result = acknowledged ? wifi::BindResult::kConfirmed : wifi::BindResult::kUnconfirmed;
+    wifi::allow_watch = !acknowledged;
+    int denied = open(SOCK_STREAM);
+    int alias = dup(denied);
+    if (alias >= 0) trap::necp_duplicated(denied, alias);
+    check("unconfirmed binding or watcher failure refuses the request", bind_zero(denied).err == unreachable);
+    int attempts = wifi::binds;
+    wifi::allow_watch = true;
+    wifi::bind_result = wifi::BindResult::kConfirmed;
+    check("no retry on an uncertain socket", bind_zero(denied).err == unreachable && wifi::binds == attempts);
+    close_socket(denied);
+    ++wifi::active.epoch;
+    check("new session cannot inherit failed binding through dup",
+          alias >= 0 && call(B_listen, {uint64_t(alias), 1}).err == unreachable);
+    if (alias >= 0) close_socket(alias);
+  }
+  wifi::binds = 0;
+  wifi::bind_result = wifi::BindResult::kNotSent;
+
+  int listener = open(SOCK_STREAM);
+  check("allow retry only before descriptor transfer", bind_zero(listener).err == unreachable);
+  wifi::bind_result = wifi::BindResult::kConfirmed;
+  auto r = bind_zero(listener);
+  check("scoped ephemeral bind", !r.err && wifi::binds == 2);
+  if (!r.err) {
+    sockaddr_in local{};
+    socklen_t len = sizeof local;
+    check("callback bound to one local IPv4", !getsockname(listener, reinterpret_cast<sockaddr*>(&local), &len) &&
+          local.sin_addr.s_addr == ip && local.sin_port);
+    check("scoped callback listen", !call(B_listen, {uint64_t(listener), 2}).err);
+    for (int attempt = 0; attempt < 3; ++attempt) {
+      int peer = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      bool started = !connect(peer, reinterpret_cast<sockaddr*>(&local), len) || errno == EINPROGRESS;
+      bool arrived = started && readable(listener, 1000);
+      check("callback arrived on loopback", arrived);
+      if (arrived) {
+        if (attempt == 1) wifi::active.peer = htonl(0x7f000002);
+        if (attempt == 2) ++wifi::active.epoch;
+        auto accepted = call(B_accept, {uint64_t(listener), 0, 0});
+        check(attempt == 0 ? "accept current display" :
+              attempt == 1 ? "refuse queued callback from another peer" : "refuse callback from old session",
+              attempt ? accepted.err == darwin::err(ECONNABORTED) : !accepted.err);
+        wifi::active.peer = ip;
+        if (!accepted.err) close_socket(static_cast<int>(accepted.v0));
+      }
+      close(peer);
+    }
+  }
+  close_socket(listener);
+  int udp = open(SOCK_DGRAM);
+  darwin_in(kAddr, htons(5353), htonl(0x7f000002));
+  auto connect_udp = [&] { return call(B_connect, {uint64_t(udp), G(kAddr), 16}); };
+  check("same prefix is not a display route", !connect_udp().err && wifi::binds == 2);
+  darwin_in(kAddr, htons(50116), ip);
+  check("clock socket follows peer", !connect_udp().err && wifi::binds == 3);
+  darwin_in(kAddr, htons(50116), htonl(0x7f000002));
+  check("bound clock socket cannot reach a different peer", connect_udp().err == darwin::err(ENETUNREACH));
+  darwin_in(kAddr, htons(50116), ip);
+  wifi::active = {};
+  check("expired clock socket stays off the default route", connect_udp().err == darwin::err(ENETUNREACH));
+  close_socket(udp);
+  // A simulated loopback display has no physical interface for mDNS.
+  // An explicit response must fail instead of using an unrelated uplink.
+  strcpy(g_exe_path, "/usr/sbin/mDNSResponder");
+  wifi::active = {ip, htonl(0xff000000), ip, 8, 3};
+  int mdns = open(SOCK_DGRAM);
+  darwin_in(kAddr, htons(5353), ip);
+  auto reply = call(B_sendto, {uint64_t(mdns), G(kData), 1, 0, G(kAddr), 16});
+  check("mDNS requires the matching interface", reply.err == darwin::err(ENETUNREACH) && wifi::binds == 3);
+  close_socket(mdns);
+  wifi::active = {};
+  strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
 }
 
 // Stop the old owner between the stale probe and unlink. Give the replacement
@@ -906,6 +1011,8 @@ int main() {
   ipv4_control_prefix();
   rights_control_truncation();
   socket_buffer_sizes();
+
+  carplay_callbacks();
 
   // Exercise the Mac socket snapshots with a private table.
   static tcp_endpoints::Bucket buckets[tcp_endpoints::kBuckets]{};
