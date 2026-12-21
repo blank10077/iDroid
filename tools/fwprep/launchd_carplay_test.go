@@ -112,15 +112,19 @@ func TestCarPlayJobs(t *testing.T) {
 				boot(true, false) // a fresh root with CarPlay from the first boot
 			}
 			boot(false, false) // an existing, pruned root
-			boot(true, false)
-			before, err := os.Stat(cache)
-			if err != nil {
-				t.Fatal(err)
+			bootTwice := func(packages bool) {
+				t.Helper()
+				boot(true, packages)
+				before, err := os.Stat(cache)
+				if err != nil {
+					t.Fatal(err)
+				}
+				boot(true, packages)
+				if after, err := os.Stat(cache); err != nil || !os.SameFile(before, after) {
+					t.Fatal("a second identical boot rewrote the job cache")
+				}
 			}
-			boot(true, false)
-			if after, err := os.Stat(cache); err != nil || !os.SameFile(before, after) {
-				t.Fatal("a second identical boot rewrote the job cache")
-			}
+			bootTwice(false)
 			if tc.phone {
 				// A prior snapshot kept the labels but also left eager startup keys.
 				doc := readDict(t, cache)
@@ -131,7 +135,24 @@ func TestCarPlayJobs(t *testing.T) {
 				boot(true, false)
 			}
 			boot(true, true)
+			const shadow = "org.example.shadow.plist"
+			if tc.phone {
+				// With CarPlay off a package can occupy the pruned label.
+				put(filepath.Join("private", packageJobDir, shadow), map[string]any{
+					"Label": kit, "Program": "/var/jb/usr/bin/example",
+					"MachServices": map[string]any{"org.example.shadow": true},
+				})
+			}
 			boot(false, true)
+			if tc.phone {
+				if readDict(t, cache)["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] == nil {
+					t.Fatal("package did not occupy the pruned label")
+				}
+				bootTwice(true) // boot checks the firmware key and its original MachServices
+				if readDict(t, cache)["LaunchDaemons"].(map[string]any)[packageJobKey+shadow] != nil {
+					t.Fatal("package still shadows the restored firmware job")
+				}
+			}
 			boot(true, false)
 			boot(false, false)
 		})
