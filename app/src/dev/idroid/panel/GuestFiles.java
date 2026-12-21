@@ -69,6 +69,10 @@ final class GuestFiles {
         // The HEVC encoder of screen mirroring. The cache patch it needs is the phone's (tools/fwprep/cache.go).
         if (device == Device.PHONE)
             copyCached(c, "assets/airplay/", new File(root, "System/Library/VideoEncoders"));
+        if (CarPlay.enabled(c) && copyCached(c, "assets/carplay/", new File(root, "usr/libexec")) == 0) {
+            Log.w(TAG, "CarPlay disabled for this boot: the display encoder could not be installed");
+            CarPlay.stop();
+        }
         copyCached(c, "assets/gamepad/", new File(root, "System/Library/HIDPlugins/ServiceFilters"));
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
@@ -465,6 +469,7 @@ final class GuestFiles {
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
             if (packages) command.add("-packages");
+            if (CarPlay.enabled(c)) command.add("-carplay");
             if (islandFill != null) {
                 command.add("-island-fill");
                 command.add(islandFill);

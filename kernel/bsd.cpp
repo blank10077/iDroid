@@ -82,7 +82,10 @@
 #include "vm.h"
 #include "gen/trap_names.inc"
 
-namespace idroid { extern char g_exe_path[1024]; }
+namespace idroid {
+extern char g_exe_path[1024];
+extern bool g_carplay;
+}
 namespace idroid::trap {
 
 Sys sysctl(Ctx& c, const uint64_t* a);
@@ -948,6 +951,13 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
     if (!bluetooth::daemon(g_exe_path) || (lflags & O_ACCMODE) != (commands ? O_WRONLY : O_RDONLY))
       return Sys::fail(d::EACCES_);
     return host(bluetooth::open_endpoint(commands, lflags));
+  }
+  // An opted-in display has its own encoder-only device. Select mode 8
+  // before returning the socket. Camera capture nodes remain camera-only.
+  if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
+    if (!g_carplay || !identity::phone() || strcmp(g_exe_path, "/usr/libexec/airplayd") ||
+        (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    return open_bridge(lflags, "camera.sock", 8);
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_screen_encoder(lflags);

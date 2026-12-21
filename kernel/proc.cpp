@@ -61,6 +61,7 @@
 
 namespace idroid {
 extern char g_exe_path[1024];
+extern bool g_carplay;
 }
 
 namespace idroid::proc {
@@ -616,6 +617,19 @@ int guest_env(const char* gpath, const char** out) {
   // a _JAVA_OPTIONS of the program's own comes first and is the one used.
   if (vm::guest_hi() < (uint64_t{1} << 43))
     out[n++] = "_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC";
+  // The optional ftvc encoder belongs only to the iPhone's display sender.
+  // Leave explicit overrides alone and require the installed file itself.
+  if (g_carplay && !strcmp(gpath, "/usr/libexec/airplayd") && identity::phone()) {
+    for (int i = 0; i < n; ++i)
+      if (std::string_view(out[i]).starts_with("DYLD_INSERT_LIBRARIES=")) return n;
+    constexpr char plugin[] = "/usr/libexec/idroid-carplay-encoder.dylib";
+    char host[path::kMax];
+    struct stat st;
+    if (!path::resolve(plugin, true, host, nullptr, nullptr, true) &&
+        !lstat(host, &st) && S_ISREG(st.st_mode) && access(host, R_OK) == 0)
+      out[n++] = "DYLD_INSERT_LIBRARIES=/usr/libexec/idroid-carplay-encoder.dylib";
+    return n;
+  }
   // Leave explicit developer overrides alone, including those used for tracing.
   if (identity::phone() && panel::motion_client(gpath)) {
     for (int i = 0; i < n; ++i)

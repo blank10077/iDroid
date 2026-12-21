@@ -14,6 +14,8 @@
 #include <netinet/in.h>
 #include <pthread.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -25,10 +27,17 @@
 #include <vector>
 
 #include "darwin.h"
+#include "identity.h"
 #include "log.h"
+#include "network_route.h"
 #include "shm.h"
 #include "signals.h"
 #include "vm.h"
+
+namespace idroid {
+extern bool g_carplay;
+extern char g_exe_path[1024];
+}
 
 namespace idroid::wifi {
 namespace {
@@ -163,6 +172,9 @@ struct Shared {
   // this boot. Turning it on shows Android's latest state again, whatever that is.
   bool guest_off = false;
   Report report{};
+  char bind_path[sizeof(sockaddr_un::sun_path)]{};
+  uint32_t revoked_session = 0;
+  uint32_t carplay_epoch = 0;  // also changes on disconnect/reconnect to the same Network
   uint32_t effective_ipv4_addr = 0;
   uint32_t effective_ipv4_mask = 0;
   uint64_t last_scan_cmd_ms = 0;
@@ -196,6 +208,17 @@ struct KevSocket {
 std::mutex g_kev_lock;
 std::vector<KevSocket> g_kev_sockets;
 bool g_kev_watching = false;
+
+// Only in the sender. The Wi-Fi reader lives in another process, so it
+// cannot itself shut down a listener when the panel drops its request.
+struct ScopedSocket {
+  int fd;
+  dev_t dev;
+  ino_t ino;
+  CarPlayLink link;
+};
+std::vector<ScopedSocket> g_scoped;
+bool g_scoped_watching = false;
 uint32_t g_kev_id_counter = 1;
 
 uint32_t freq_to_channel(uint32_t freq) {
@@ -252,6 +275,25 @@ Report effective_report_locked() {
     r.security = 0;
   }
   return r;
+}
+
+// Never infer a head unit from the default gateway or grant the whole prefix
+// access. Require two different unicast addresses on a real, contiguous link.
+CarPlayLink carplay_locked() {
+  const Report& r = g_shared->report;
+  if (!g_carplay || !g_shared->enabled || !g_shared->client_connected || g_shared->guest_off ||
+      !r.powered || !r.associated || !r.carplay_session || r.carplay_session == g_shared->revoked_session ||
+      !r.ipv4_mask || r.ipv4_addr == r.carplay_peer || ((r.ipv4_addr ^ r.carplay_peer) & r.ipv4_mask))
+    return {};
+  uint32_t host = ~ntohl(r.ipv4_mask);
+  if (host & (host + 1)) return {};
+  auto unicast = [host](uint32_t ip) {
+    uint32_t addr = ntohl(ip), first = addr >> 24;
+    return first && first != 127 && first < 224 &&
+           (host == 1 || ((addr & host) && (addr & host) != host));
+  };
+  if (!unicast(r.ipv4_addr) || !unicast(r.carplay_peer)) return {};
+  return {r.ipv4_addr, r.ipv4_mask, r.carplay_peer, r.carplay_session, g_shared->carplay_epoch};
 }
 
 uint32_t enqueue_command_locked(CommandOp op, uint32_t arg = 0) {
@@ -926,10 +968,18 @@ Sys handle_set_a80211(const A80211Req& req) {
       if (!g_shared) return Sys::ok();
       uint32_t en0_addr = 0, en0_mask = 0;
       trap::net_en0_ipv4(&en0_addr, &en0_mask);
-      bool changed = false, notify = false;
+      bool changed = false, notify = false, leave = false;
       {
         shm::Hold hold(g_shared->lock);
         const Report prev = effective_report_locked();
+        if (!on) {
+          if (auto link = carplay_locked()) {
+            g_shared->revoked_session = link.session;
+            ++g_shared->carplay_epoch;
+            enqueue_command_locked(kCmdLeaveCarPlay, link.session);
+            leave = true;
+          }
+        }
         g_shared->guest_off = !on;
         const Report now = effective_report_locked();
         // One POWER_CHANGED when what the guest sees flips, and nothing for a request that
@@ -946,6 +996,7 @@ Sys handle_set_a80211(const A80211Req& req) {
           notify = push_transition_locked(prev, now, addr, mask, addr, mask);
         }
       }
+      if (leave) shm::futex_wake_all(&g_shared->cmd_wake_gen);
       if (changed) {
         shm::futex_wake_all(&g_shared->generation);
         if (notify) shm::futex_wake_all(&g_shared->event_seq);
@@ -1004,8 +1055,150 @@ bool enabled() {
 
 void set_client_connected(bool connected) {
   if (!g_shared) return;
+  bool revoke = false;
+  {
+    shm::Hold hold(g_shared->lock);
+    g_shared->client_connected = connected;
+    if (!connected && g_shared->report.carplay_session) {
+      g_shared->report.carplay_peer = 0;
+      g_shared->report.carplay_session = 0;
+      ++g_shared->carplay_epoch;
+      g_shared->generation.fetch_add(1, std::memory_order_release);
+      revoke = true;
+    }
+  }
+  if (revoke) shm::futex_wake_all(&g_shared->generation);
+}
+
+// NetworkLink deliberately omits the physical transport bits for VPNs.
+// The panel also checks Android capabilities when authorizing each bind.
+static bool vpn_route() {
+  const auto route = trap::network_route();
+  return route.published && (route.flags & 4) && !route.functional_type();
+}
+
+CarPlayLink carplay_link() {
+  if (!g_carplay || !g_shared ||
+      (strcmp(g_exe_path, "/usr/libexec/airplayd") && strcmp(g_exe_path, "/usr/sbin/mDNSResponder")) ||
+      !identity::phone())
+    return {};
   shm::Hold hold(g_shared->lock);
-  g_shared->client_connected = connected;
+  return carplay_locked();
+}
+
+// Do not retain a second open reference to a socket: the guest's last
+// close must still release its port. Pin and identify it only at revocation.
+static void* watch_carplay(void*) {
+  for (;;) {
+    uint32_t seen = g_shared->generation.load(std::memory_order_acquire);
+    {
+      std::lock_guard<std::mutex> hold(g_kev_lock);
+      const auto active = carplay_link();
+      std::erase_if(g_scoped, [&](const ScopedSocket& s) {
+        if (s.link == active) return false;
+        int copy = fcntl(s.fd, F_DUPFD_CLOEXEC, 0);
+        if (copy >= 0) {
+          struct stat st{};
+          if (!fstat(copy, &st) && st.st_dev == s.dev && st.st_ino == s.ino)
+            shutdown(copy, SHUT_RDWR);
+          close(copy);
+        }
+        return true;
+      });
+      if (g_scoped.empty()) {
+        g_scoped_watching = false;
+        return nullptr;
+      }
+    }
+    shm::wait(&g_shared->generation, seen, -1);
+  }
+}
+
+bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
+  struct stat st{};
+  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || vpn_route() ||
+      fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return false;
+  if (pinned >= 0) {
+    struct stat expected{};
+    if (fstat(pinned, &expected) || expected.st_dev != st.st_dev || expected.st_ino != st.st_ino) return false;
+  }
+  std::lock_guard<std::mutex> hold(g_kev_lock);
+  if (carplay_link() != link) return false;
+  if (!g_scoped_watching) {
+    pthread_t watcher;
+    if (create_host_thread(&watcher, nullptr, watch_carplay, nullptr)) return false;
+    pthread_detach(watcher);
+    g_scoped_watching = true;
+  }
+  std::erase_if(g_scoped, [fd](const ScopedSocket& s) { return s.fd == fd; });
+  g_scoped.push_back({fd, st.st_dev, st.st_ino, link});
+  return true;
+}
+
+void set_bind_socket_path(const char* wifi_path) {
+  if (!g_shared || !g_carplay || !wifi_path) return;
+  shm::Hold hold(g_shared->lock);
+  g_shared->bind_path[0] = 0;
+  size_t n = strlen(wifi_path);
+  if (n + sizeof ".bind" > sizeof g_shared->bind_path) return;
+  memcpy(g_shared->bind_path, wifi_path, n);
+  memcpy(g_shared->bind_path + n, ".bind", sizeof ".bind");
+}
+
+// Network.bindSocket belongs to the Android panel. Transfer one descriptor
+// on its private Unix socket, with the session checked on both sides. Never
+// hold the arena lock while waiting for Android.
+BindResult bind_carplay_socket(int fd, const CarPlayLink& link) {
+  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || carplay_link() != link || vpn_route()) return BindResult::kNotSent;
+  int family = 0, protocol = 0;
+  socklen_t size = sizeof family;
+  if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) ||
+      (family != AF_INET && family != AF_INET6) ||
+      getsockopt(fd, SOL_SOCKET, SO_PROTOCOL, &protocol, &size) ||
+      (protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)) return BindResult::kNotSent;
+  sockaddr_un sun{};
+  sun.sun_family = AF_UNIX;
+  {
+    shm::Hold hold(g_shared->lock);
+    if (!g_shared->bind_path[0]) return BindResult::kNotSent;
+    memcpy(sun.sun_path, g_shared->bind_path, sizeof sun.sun_path);
+  }
+  int ctrl = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  if (ctrl < 0) return BindResult::kNotSent;
+  timeval timeout{0, 500000};
+  ucred peer{};
+  socklen_t len = sizeof peer;
+  BindResult result = BindResult::kNotSent;
+  if (!setsockopt(ctrl, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout) &&
+      !setsockopt(ctrl, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout) &&
+      !connect(ctrl, reinterpret_cast<sockaddr*>(&sun), sizeof sun) &&
+      !getsockopt(ctrl, SOL_SOCKET, SO_PEERCRED, &peer, &len) && peer.uid == getuid()) {
+    uint8_t bytes[5] = {'B'};
+    memcpy(bytes + 1, &link.session, 4);
+    iovec iov{bytes, sizeof bytes};
+    alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))]{};
+    msghdr msg{};
+    msg.msg_iov = &iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control;
+    msg.msg_controllen = sizeof control;
+    auto* c = CMSG_FIRSTHDR(&msg);
+    c->cmsg_level = SOL_SOCKET;
+    c->cmsg_type = SCM_RIGHTS;
+    c->cmsg_len = CMSG_LEN(sizeof fd);
+    memcpy(CMSG_DATA(c), &fd, sizeof fd);
+    // Unix streams deliver SCM_RIGHTS with the first byte. Even a short
+    // write may have handed the socket to the panel.
+    ssize_t sent = sendmsg(ctrl, &msg, MSG_NOSIGNAL);
+    if (sent > 0) {
+      result = BindResult::kUnconfirmed;
+      char answer;
+      if (sent == sizeof bytes && recv(ctrl, &answer, 1, 0) == 1 && answer == '1')
+        result = BindResult::kConfirmed;
+    }
+  }
+  close(ctrl);
+  return result;
 }
 
 std::atomic<uint32_t>* cmd_generation() {
@@ -1082,6 +1275,7 @@ void report_scans(uint32_t scan_seq, const ScanEntry* entries, size_t count) {
 void report(const Report& r) {
   uint32_t eff_addr = 0, eff_mask = 0;
   trap::net_en0_ipv4(&eff_addr, &eff_mask);
+  const bool block = r.carplay_session && (!g_carplay || !identity::phone() || vpn_route());
   bool first = false;
   bool notify_events = false;
   {
@@ -1091,7 +1285,13 @@ void report(const Report& r) {
     uint32_t prev_eff_addr = g_shared->effective_ipv4_addr;
     uint32_t prev_eff_mask = g_shared->effective_ipv4_mask;
 
+    const auto previous = carplay_locked();
     g_shared->report = r;
+    if (block || !g_shared->client_connected) {
+      g_shared->report.carplay_peer = 0;
+      g_shared->report.carplay_session = 0;
+    }
+    if (previous != carplay_locked()) ++g_shared->carplay_epoch;
     g_shared->effective_ipv4_addr = eff_addr;
     g_shared->effective_ipv4_mask = eff_mask;
     g_shared->has_report = true;
@@ -1204,6 +1404,7 @@ bool set_kev_filter(int fd, uint64_t arg, Sys* out) {
 
 void on_fd_closed(int fd) {
   std::lock_guard<std::mutex> hold(g_kev_lock);
+  std::erase_if(g_scoped, [fd](const ScopedSocket& s) { return s.fd == fd; });
   std::erase_if(g_kev_sockets, [&](const KevSocket& s) {
     if (s.guest_fd != fd) return false;
     close(s.write_fd);
@@ -1256,6 +1457,8 @@ void after_fork(bool child) {
     for (const auto& s : g_kev_sockets) close(s.write_fd);
     g_kev_sockets.clear();
     g_kev_watching = false;
+    g_scoped.clear();
+    g_scoped_watching = false;
   }
   g_kev_lock.unlock();
 }
