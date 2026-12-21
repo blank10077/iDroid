@@ -76,7 +76,9 @@ int main() {
     rmdir(dir);
     return 0;
   }
-  assert(bound && listen(server, 1) == 0);
+  // The controller can enqueue V, I and J back-to-back before this test
+  // thread accepts the first socket. Its connects are nonblocking.
+  assert(bound && listen(server, 3) == 0);
 
   assert(open_endpoint(false, O_RDONLY) == -1 && errno == ENXIO);
   int tx = open_endpoint(true, O_WRONLY);
@@ -170,10 +172,16 @@ int main() {
     send_bytes(tx, {1,1,4,5,0x33,0x8b,0x9e,length,count});
     assert(event(rx) == Bytes({4,15,4,status,1,1,4}));
   };
+  int accessory = -1;
   auto accept_inquiry = [&] {
     assert(ready(server));
     int fd = accept(server, nullptr, nullptr);
     assert(fd >= 0 && ready(fd) && read(fd, &byte, 1) == 1 && byte == 'I');
+    if (wireless_iap && accessory < 0) {
+      assert(ready(server));
+      accessory = accept(server, nullptr, nullptr);
+      assert(accessory >= 0 && ready(accessory) && read(accessory, &byte, 1) == 1 && byte == 'J');
+    }
     return fd;
   };
   auto ended = [&](int fd) {
@@ -561,7 +569,18 @@ int main() {
     close(offer);
     assert(event(rx) == down);
   }
+  // The pending accessory outlives ordinary inquiry completion but
+  // loses its controller on a valid reset, even before another power on.
+  assert(accessory >= 0 && !ready(accessory, 25));
+  command(0x0c03, {1}, 0x12);
+  assert(!ready(accessory, 25));
+  command(0x0c03);
+  ended(accessory);
+  accessory = -1;
   wireless_iap = false;
+  command(0x0c01, {0x5f,0,0xc0,0,2,64,0x27,32});
+  command(0x0c45, {2});
+  command(0x0c56, {1});
   resume(true);
   send_bytes(offer, {'A',16});
   assert(!ready(rx, 30));  // resuming does not replace the saved guest key
@@ -586,6 +605,7 @@ int main() {
   command(0x0c03);
   ended(offer);
   ended(br);
+  wireless_iap = true;
   inquiry(4);
   br = accept_inquiry();
   command(0x0c1a, {2});
@@ -593,6 +613,8 @@ int main() {
   close(tx);
   ended(offer);
   ended(br);
+  ended(accessory);
+  wireless_iap = false;
   assert(ready(rx) && read(rx, &byte, 1) == 0);
   close(rx);
   tx = open_endpoint(true, O_WRONLY);

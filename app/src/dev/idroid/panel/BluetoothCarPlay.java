@@ -14,10 +14,12 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.net.LocalSocket;
 import android.net.MacAddress;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.MessageQueue;
 import android.os.SystemClock;
 
 import java.io.Closeable;
@@ -33,19 +35,20 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     // guest-facing accessory end uses the complementary UUID in BluetoothSink.
     private static final UUID DEVICE = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
     private final Activity activity;
+    private final LocalSocket controller;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable timeout = this::close;
     private final HashMap<BluetoothDevice, Integer> sizes = new HashMap<>();
     private final int generation = Kernel.generation();
     private final long deadline = SystemClock.elapsedRealtime() + BluetoothDiscovery.BondWindow.VISIBLE_SECONDS * 1000L;
     private volatile BluetoothServerSocket server;
-    private volatile BluetoothSocket pending;
-    private volatile BluetoothSocket reported;
+    private final BluetoothDiscovery.Incoming<BluetoothSocket> incoming = new BluetoothDiscovery.Incoming<>();
     private volatile boolean closed;
     private boolean registered;
 
-    BluetoothCarPlay(Activity activity) {
+    BluetoothCarPlay(Activity activity, LocalSocket controller) {
         this.activity = activity;
+        this.controller = controller;
     }
 
     boolean active() {
@@ -54,7 +57,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     }
 
     boolean waitingForSelection() {
-        return active() && pending != null;
+        return active() && incoming.pending() != null;
     }
 
     // Main thread. Register before listening so Android 16 can tell us the
@@ -62,6 +65,13 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     // this broadcast again. In that case the size stays unknown.
     void listen() {
         try {
+            // This callback belongs to this listener, never a successor
+            // that a new controller might already have opened.
+            main.getLooper().getQueue().addOnFileDescriptorEventListener(controller.getFileDescriptor(),
+                    MessageQueue.OnFileDescriptorEventListener.EVENT_INPUT, (fd, events) -> {
+                        close();
+                        return 0;
+                    });
             BluetoothAdapter adapter = BluetoothLink.adapter(activity);
             if (adapter == null || !adapter.isEnabled()) {
                 close();
@@ -104,9 +114,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     private void offer(BluetoothSocket socket) {
         try {
             if (active() && activity.hasWindowFocus() && BluetoothLink.permitted(activity) && bonded(socket)) {
-                BluetoothSocket old = pending;
-                pending = socket;
-                release(old);
+                release(incoming.replace(socket));
                 return;
             }
         } catch (RuntimeException unavailable) { }
@@ -115,27 +123,40 @@ final class BluetoothCarPlay extends BroadcastReceiver {
 
     // The scan worker can report just the incoming accessory. It never
     // enumerates Android's other bonds or opens a physical connection.
-    byte[] record() {
-        BluetoothSocket socket = pending;
+    final class Candidate {
+        final BluetoothSocket socket;
+        final byte[] record;
+
+        Candidate(BluetoothSocket socket, byte[] record) {
+            this.socket = socket;
+            this.record = record;
+        }
+
+        void reported() {
+            incoming.reported(socket, SystemClock.elapsedRealtime());
+        }
+    }
+
+    Candidate candidate() {
+        BluetoothSocket socket = incoming.pending();
         if (socket == null || !active() || !bonded(socket)) return null;
         BluetoothDevice device = socket.getRemoteDevice();
         BluetoothClass cls = device.getBluetoothClass();
         if (cls == null) return null;
         byte[] record = BluetoothDiscovery.accessory(MacAddress.fromString(device.getAddress()).toByteArray(),
                 BluetoothInquiry.deviceClass(cls), 0, device.getName());
-        if (record != null) reported = socket;
-        return record;
+        return record == null ? null : new Candidate(socket, record);
     }
 
     // Main thread. BluetoothPairing checks the guest's foreground input and
     // requires an existing guest association or its normal SSP confirmation.
-    Session take(byte[] request) {
-        BluetoothSocket socket = pending;
-        if (socket == null || socket != reported || !active() || !BluetoothLink.permitted(activity)) return null;
+    Session take(BluetoothDiscovery.AudioPeers<?> taps, byte[] request, long now) {
+        BluetoothSocket socket = incoming.selected(taps, request, now);
+        if (socket == null || !active() || !BluetoothLink.permitted(activity)) return null;
         BluetoothDevice peer = socket.getRemoteDevice();
         if (!Arrays.equals(MacAddress.fromString(peer.getAddress()).toByteArray(),
                 Arrays.copyOfRange(request, 1, 7)) || !bonded(socket)) return null;
-        pending = null;
+        incoming.replace(null);
         Session result = new Session(socket, sizes.getOrDefault(peer, 0));
         close();
         return result;
@@ -157,22 +178,20 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             if (sizes.size() < 16 || sizes.containsKey(peer)) sizes.put(peer, size);
         } else {
             sizes.remove(peer);
-            if (pending != null && peer.equals(pending.getRemoteDevice())) {
-                release(pending);
-                pending = null;
-            }
+            BluetoothSocket pending = incoming.pending();
+            if (pending != null && peer.equals(pending.getRemoteDevice())) release(incoming.replace(null));
         }
     }
 
     void close() {
         if (closed) return;
         closed = true;
+        main.getLooper().getQueue().removeOnFileDescriptorEventListener(controller.getFileDescriptor());
+        release(controller);
         main.removeCallbacks(timeout);
         if (registered) activity.unregisterReceiver(this);
         release(server);
-        release(pending);
-        pending = null;
-        reported = null;
+        release(incoming.replace(null));
         sizes.clear();
     }
 

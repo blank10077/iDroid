@@ -805,7 +805,7 @@ void* serve(void* opaque) {
   // up Android's permission UI. The panel also ignores this notice at boot.
   int power = connect_panel('P');
   if (power >= 0) close(power);
-  int scan = -1, inquiry = -1, visibility = -1;
+  int scan = -1, inquiry = -1, visibility = -1, accessory = -1;
   bool offered = false, waiting = false;
   ClassicPairing classic;
   Central central;
@@ -982,7 +982,10 @@ void* serve(void* opaque) {
     bool searching = state.inquiring();
     unsigned size = state.command(op, packet + 4, packet[3], event);
     bool reset = op == 0x0c03 && !event[6];
-    if (reset) central.reset();
+    if (reset) {
+      central.reset();
+      if (accessory >= 0) close(std::exchange(accessory, -1));
+    }
     if (!send_event(events, event, size)) break;
     // Opening Bluetooth settings on 24B156 enables page scan and starts
     // Inquiry in either order. Page scan is not discoverability. Offer a
@@ -1010,6 +1013,13 @@ void* serve(void* opaque) {
     if (searching != state.inquiring()) {
       if (inquiry >= 0) close(inquiry);
       inquiry = state.inquiring() && classic.stage != ClassicPairing::Paging ? connect_panel('I') : -1;
+      if (inquiry >= 0 && wireless_iap) {
+        // A displayed accessory can be selected after Inquiry Complete.
+        // Keep its lifetime separate from the scan, up to reset or teardown.
+        pollfd watch{accessory, POLLIN, 0};
+        if (accessory >= 0 && poll(&watch, 1, 0) > 0) close(std::exchange(accessory, -1));
+        if (accessory < 0) accessory = connect_panel('J');
+      }
     }
     if (active != state.discovering()) {
       if (scan >= 0) close(scan);
@@ -1019,6 +1029,7 @@ void* serve(void* opaque) {
   }
   if (scan >= 0) close(scan);
   if (inquiry >= 0) close(inquiry);
+  if (accessory >= 0) close(accessory);
   if (visibility >= 0) close(visibility);
   central.reset();
   close(commands);
