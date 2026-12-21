@@ -10,7 +10,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private final ArrayDeque<byte[]> replies = new ArrayDeque<>();
     private final BluetoothSink sink;
     private int rate, samples, pauses;
-    private BluetoothRfcomm.Sender toGuest;
+    private BluetoothRfcomm.GuestPort toGuest;
     private byte[] received;
     private int opens, closes;
     private boolean refuse, offline;
@@ -246,10 +246,28 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         check(closes == 2 && refused(toGuest, bytes(47)));
         offline = false;
         openPort();
+        // The accessory reader reaches EOF while the guest is idle and a
+        // reply is queued. Disconnect exactly once, without an audio reset.
+        BluetoothRfcomm.GuestPort ended = toGuest;
+        ended.send(bytes(48));
+        ended.disconnected();
+        expect(324, 9,0x53,1,0xd9);
+        ended.disconnected();
+        check(closes == 3 && refused(ended, bytes(49)) && replies.isEmpty());
+        send(67, 9,0x73,1,0xf3);
+        openPort();
+        ended.disconnected();
+        check(opens == 4 && closes == 3 && replies.isEmpty());
+        exchangeStatus();
+        send(67, 3,0xef,9, 0xe1,5,11,0x8d, 0x70);
+        send(67, 11,0xff,1,1,0x86);
+        check(replies.isEmpty());
+        toGuest.send(bytes(50));
+        expect(324, 9,0xef,3,50,0x40);
         send(1, 6,11,4,0, 67,0,68,1);
         expect(1, 7,11,4,0, 67,0,68,1);
         sink.close();
-        check(closes == 3 && pauses == 0 && replies.isEmpty());
+        check(closes == 4 && pauses == 0 && replies.isEmpty());
     }
 
     // Deterministic scale factors and compressed bits. Tail samples

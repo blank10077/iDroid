@@ -11,12 +11,17 @@ import java.util.Arrays;
  * control messages follow Bluetooth RFCOMM 1.2 sections 5 and 6. Only the
  * credit-based session used by 24B156 is supported. The owner calls
  * BluetoothSink.receive/close and all accessory callbacks on one thread.
- * Post input from any reader to that thread with its original Sender.
+ * Post input and EOF from a reader to that thread with its original GuestPort.
  * Callbacks must not re-enter receive or close.
  */
 final class BluetoothRfcomm {
     interface Sender {
         void send(byte[] data) throws IOException;
+    }
+
+    interface GuestPort extends Sender {
+        // After open returns, report EOF even if the guest has stopped writing.
+        void disconnected() throws IOException;
     }
 
     interface Accessory extends Sender {
@@ -26,7 +31,7 @@ final class BluetoothRfcomm {
     interface Factory {
         // Return a new endpoint for each connection. An IOException refuses
         // just this DLCI, leaving the ACL link and audio sink available.
-        Accessory open(Sender toGuest) throws IOException;
+        Accessory open(GuestPort toGuest) throws IOException;
     }
 
     private static final int DLCI = 2;  // channel 1, opened by the initiator
@@ -75,14 +80,26 @@ final class BluetoothRfcomm {
 
     // The ACL link may outlive several sessions. A previous reader must
     // never deliver its bytes to the next occupant of this DLCI.
-    private final class Port implements Sender {
+    private final class Port implements GuestPort {
         final Thread owner = Thread.currentThread();
         final ArrayDeque<byte[]> pending = new ArrayDeque<>();
         Accessory accessory;
         int queued;
 
-        @Override public void send(byte[] data) throws IOException {
+        private void checkOwner() throws IOException {
             if (Thread.currentThread() != owner) throw new IOException("Wrong RFCOMM thread");
+        }
+
+        @Override public void disconnected() throws IOException {
+            checkOwner();
+            if (port != this) return; // duplicate EOF or a previous connection
+            if (accessory == null) throw new IOException("RFCOMM port still opening");
+            closePort();
+            BluetoothRfcomm.this.send(DLCI, DISC);
+        }
+
+        @Override public void send(byte[] data) throws IOException {
+            checkOwner();
             if (port != this) throw new IOException("RFCOMM port closed");
             if (data.length > MAX_PENDING - queued) throw new IOException("RFCOMM queue full");
             for (int at = 0; at < data.length; at += frameSize)
@@ -199,14 +216,14 @@ final class BluetoothRfcomm {
                 port.drain();
             }
             if (size > 0) {
+                Port current = port;
                 try {
-                    port.accessory.send(Arrays.copyOfRange(frame, start, start + size));
+                    current.accessory.send(Arrays.copyOfRange(frame, start, start + size));
                 } catch (IOException disconnected) {
-                    closePort();
-                    send(dlci, DISC);
+                    current.disconnected();
                     return;
                 }
-                send(dlci, UIH | 16, (byte) 1);
+                if (port == current) send(dlci, UIH | 16, (byte) 1);
             }
         } else {
             send(dlci, DM);
