@@ -258,6 +258,13 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Each service has one event queue owner. Matching iterators retain the generation
   of each device so a delayed termination still identifies the departing device.
   Detaching discards undelivered input and releases controls already sent to the reader.
+- **CarPlay touch input.** On an iPhone guest, `airplayd` can register one AirPlay
+  touchscreen through `IOHIDResource`. A separate digitizer in `backboardd` publishes
+  the receiver's `displayUUID` and keeps its contacts apart from the built-in panel.
+  The supported layout is the two-contact, 12-byte report in
+  [carplay_touch.h](../kernel/carplay_touch.h). Reconnecting invalidates the old
+  producer. A late report or close cannot affect the new session. This input path
+  does not start CarPlay services or set up a receiver connection.
 - **External keyboards.** Only connected keyboards publish HID services. The panel sends
   all eight slots on connection, including empty slots for devices unplugged during boot.
   On removal, held keys are released on the old queue before the service terminates.

@@ -93,6 +93,7 @@ HOST_TESTS="
   cputopotest
   iosurfacetest
   avcseektest
+  carplaytouchtest
   videosurfacetest
   plainformtest
   panelreadtest
@@ -262,6 +263,7 @@ if [ -x "$CXX" ]; then
   link_test cputopotest    tests/host/cputopotest.cpp
   link_test iosurfacetest  tests/host/iosurfacetest.cpp "$OBJ/iosurface.o"
   link_test avcseektest     tests/host/avcseektest.cpp
+  link_test carplaytouchtest tests/host/carplaytouchtest.cpp
   link_test videosurfacetest tests/host/videosurfacetest.cpp kernel/bsd.cpp "$OBJ/log.o"
   link_test plainformtest  tests/host/plainformtest.cpp
   link_test panelreadtest  tests/host/panelreadtest.cpp
@@ -481,6 +483,10 @@ if [ "$TARGET" = local ] && [ ! -x build/host/avcseektest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/avcseektest.cpp -o build/host/avcseektest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/carplaytouchtest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
+    tests/host/carplaytouchtest.cpp -o build/host/carplaytouchtest
 fi
 if [ "$TARGET" = local ] && [ ! -x build/host/videosurfacetest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
