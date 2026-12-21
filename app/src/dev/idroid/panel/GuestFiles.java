@@ -77,8 +77,12 @@ final class GuestFiles {
         appCryptex(c, root, device);
         // With the launch daemons of the bootstrap's packages where that setting is on: a
         // boot without it (off, or a safe boot) runs none of them.
-        daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
+        boolean jobsReady = daemonJobs(c, root, enableSileo && SileoBootstrap.isInstalled(root),
                 device == Device.PHONE ? (islandFill ? "yes" : "no") : null);
+        if (!jobsReady && CarPlay.enabled(c)) {
+            Log.w(TAG, "CarPlay disabled for this boot: the guest services could not be prepared");
+            CarPlay.stop();
+        }
         shallowFramebuffer(root);
         timeZone(root, device);
         registry(c, root);
@@ -457,14 +461,14 @@ final class GuestFiles {
      * a root needs (an older prune version, a missing stamp, iDroid's jobs, the guest daemons
      * present) and changes nothing where it is current, so it runs before every boot.
      */
-    private static void daemonJobs(Context c, File root, boolean packages, String islandFill) {
+    private static boolean daemonJobs(Context c, File root, boolean packages, String islandFill) {
         if (!new File(root, "System/Library/xpc/launchd.plist").exists()
-                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return;
+                && !new File(root, "System/Library/xpc/launchd.plist.orig").exists()) return false;
         try {
             File fwprep = new File(c.getApplicationInfo().nativeLibraryDir, "libfwprep.so");
             if (!fwprep.exists()) {
                 Log.w(TAG, "no fwprep in this build: cannot register guest daemons");
-                return;
+                return false;
             }
             java.util.List<String> command = new java.util.ArrayList<>(
                     java.util.Arrays.asList(fwprep.getPath(), "job", "-root", root.getPath()));
@@ -479,12 +483,14 @@ final class GuestFiles {
                     .redirectOutput(new File(root.getParentFile(), "fwprep-job.log"))
                     .start();
             if (!BootWait.exited(p, 30)) p.destroy();
-            else if (p.exitValue() != 0) Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
+            else if (p.exitValue() == 0) return true;
+            else Log.w(TAG, "fwprep job failed (files/fwprep-job.log)");
         } catch (IOException e) {
             Log.w(TAG, "cannot register guest daemons", e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return false;
     }
 
     /**
