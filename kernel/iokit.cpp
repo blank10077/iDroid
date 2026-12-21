@@ -2091,6 +2091,10 @@ struct Connection {
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
 };
 ObjectList<Connection> g_conns;
+// Serialize IOHIDResource calls in this process, including the Connection
+// snapshot and the client's queue mapping. The shared input lock below
+// arbitrates ownership across processes.
+std::mutex g_user_device_lock;
 
 // One request at a time on a connection to a package's daemon, whichever thread asks.
 std::mutex g_package_locks[16];
@@ -3131,6 +3135,7 @@ namespace { void reset_hid_after_fork(); }
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  new (&g_user_device_lock) std::mutex();
   // A child has none of its parent's connections (its ports are not the child's): what it
   // would send to a package's daemon would mix with the parent's.
   for (std::mutex& m : g_package_locks) new (&m) std::mutex();
@@ -4582,6 +4587,7 @@ struct ButtonReports {
   ButtonReport pending[32];
   hostlink::DeviceInfo display;
   carplay::TouchQueue touches;
+  int32_t producer_pid;  // guest PID, protected along with touches by lock
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
@@ -4932,7 +4938,9 @@ void* deliver_buttons(void*) {
   // from backboardd's IOHIDEventService.
   const char* base = strrchr(g_exe_path, '/');
   const bool display_owner = g_car_touch.node >= 0 && !strcmp(base ? base + 1 : g_exe_path, "backboardd");
-  int source = 0;
+  // Unknown on startup: the shared registry can outlive a reader, even
+  // if the producer has already gone away before the replacement starts.
+  int source = -1;
   for (;;) {
     ButtonReport report{};
     hostlink::DeviceInfo display{};
@@ -4960,7 +4968,7 @@ void* deliver_buttons(void*) {
     }
     std::lock_guard<std::mutex> hold(g_hid_lock);
     if (action == Display) {
-      if (g_car_touch.source >= 0) hotplug_device(g_car_touch, g_car_touch.source, nullptr);
+      if (!source || g_car_touch.source >= 0) hotplug_device(g_car_touch, g_car_touch.source, nullptr);
       if (source) hotplug_device(g_car_touch, source, &display);
     } else if (action == Touch) {
       hostlink::Input touch{};
@@ -5002,16 +5010,23 @@ int32_t create_car_touch(Connection& cn, const Value& props, const Value& descri
   if (auto* v = props.get("ProductID"); v && v->t == Value::kNumber) display.product = v->num;
   shm::Hold hold(g_buttons->lock);
   cn.car_source = g_buttons->touches.attach();
+  g_buttons->producer_pid = proc::self_pid();
   g_buttons->display = display;
   shm::wake_all(&g_buttons->changed);
   return 0;
+}
+
+void detach_car_touch_locked(int source) {
+  if (!g_buttons->touches.detach(source)) return;
+  g_buttons->producer_pid = 0;
+  shm::wake_all(&g_buttons->changed);
 }
 
 void close_user_device(Connection& cn) {
   cn.home_button = false;
   if (!cn.car_source) return;
   shm::Hold hold(g_buttons->lock);
-  if (g_buttons->touches.detach(cn.car_source)) shm::wake_all(&g_buttons->changed);
+  detach_car_touch_locked(cn.car_source);
   cn.car_source = 0;
 }
 
@@ -5140,6 +5155,12 @@ bool surface_props(const std::string& ser, iosurface::Props* p) {
 
 }  // namespace
 
+void release_process(int32_t pid) {
+  if (!g_buttons || pid <= 0) return;
+  shm::Hold hold(g_buttons->lock);
+  if (g_buttons->producer_pid == pid) detach_car_touch_locked(g_buttons->touches.source);
+}
+
 void init_input() {
   g_buttons = shm::make<ButtonReports>();
   g_inputs = shm::make<InputRegistry>();
@@ -5200,6 +5221,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
   const uint32_t object_generation = rq.kobj_data >> 32;
   if (node >= static_cast<int>(g_nodes.size())) node = -1;
   Connection* const conn = kind == Kobj::kIoConnect ? g_conns.at(rq.kobj_data) : nullptr;
+  std::unique_lock<std::mutex> user_device;
+  if (conn && g_nodes[conn->node].cls == "IOHIDResource")
+    user_device = std::unique_lock(g_user_device_lock);
   Iterator* const iter = kind == Kobj::kIoIterator ? g_iters.at(rq.kobj_data) : nullptr;
   auto need_node = [&]() {
     if (node < 0) { out.ret = kIOReturnBadArgument; return false; }

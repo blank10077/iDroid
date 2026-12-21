@@ -11,6 +11,9 @@ namespace idroid::iokit {
 // Allocates the shared input queue before guest processes fork.
 void init_input();
 
+// An exiting or reaped guest process may still own the display digitizer.
+void release_process(int32_t pid);
+
 // Built-in panel geometry reported by IOMobileFramebufferShim and touch rim detection
 // (defaults to iPhone14,7: 1170 x 2532 at 460 ppi; overridable with --panel WxH[@PPI]).
 extern uint32_t g_panel_width;
