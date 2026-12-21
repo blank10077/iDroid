@@ -2,6 +2,8 @@
 
 package dev.idroid.panel;
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
@@ -16,6 +18,10 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     private boolean refuse, offline;
 
     private BluetoothSinkTest(boolean accessory) {
+        this(accessory, true);
+    }
+
+    private BluetoothSinkTest(boolean accessory, boolean audio) {
         sink = accessory ? new BluetoothSink(this, sender -> {
             toGuest = sender;
             if (refuse) throw new IOException("Accessory unavailable");
@@ -27,7 +33,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
                 }
                 @Override public void close() { ++closes; }
             };
-        }) : new BluetoothSink(this);
+        }, audio) : new BluetoothSink(this);
     }
 
     @Override public void send(byte[] pdu) { replies.add(pdu); }
@@ -39,6 +45,33 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
 
     private static void check(boolean ok) {
         if (!ok) throw new AssertionError();
+    }
+
+    // The sink thread alone sees the ordered chunks, then exactly one EOF.
+    private static void reader(int size) throws IOException, InterruptedException {
+        byte[] source = new byte[size];
+        for (int i = 0; i < size; ++i) source[i] = (byte) (i / 9);
+        ByteArrayOutputStream output = new ByteArrayOutputStream();
+        Thread owner = Thread.currentThread();
+        int[] eof = {0};
+        BluetoothRfcomm.Reader worker = new BluetoothRfcomm.Reader(new ByteArrayInputStream(source),
+                new BluetoothRfcomm.GuestPort() {
+                    public void send(byte[] data) throws IOException {
+                        check(Thread.currentThread() == owner && eof[0] == 0);
+                        output.write(data);
+                    }
+                    public void disconnected() {
+                        check(Thread.currentThread() == owner);
+                        ++eof[0];
+                    }
+                });
+        Thread reader = new Thread(worker);
+        reader.start();
+        reader.join(5000);
+        check(!reader.isAlive() && output.size() == 0 && eof[0] == 0);
+        worker.pump();
+        worker.pump();
+        check(eof[0] == 1 && Arrays.equals(output.toByteArray(), Arrays.copyOf(source, Math.min(size, 32768))));
     }
 
     private static byte[] bytes(int... values) {
@@ -119,6 +152,25 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         send(1, 6,11,4,0, 64,0,65,1);
         expect(1, 7,11,4,0, 64,0,65,1);
         rejects(packet(64, bytes(1)));
+    }
+
+    private void serialOnly() throws IOException {
+        open(64, 1);
+        send(64, 2,0,1,0,8, 0x35,3,0x19,0x10,2,0,2,0);
+        expect(321, 3,0,1,0,9, 0,1,0,1,0,1,0,2,0);
+        send(64, 2,0,2,0,8, 0x35,3,0x19,0x11,0x0b,0,2,0);
+        expect(321, 3,0,2,0,5, 0,0,0,0,0);
+        send(64, 4,0,3,0,14, 0,1,0,1,3,0, 0x35,5,10,0,0,255,255,0);
+        expect(321, 1,0,3,0,2, 0,2);
+        send(64, 4,0,4,0,12, 0,1,0,2,0,24, 0x35,3,9,0,4,0);
+        expect(321, 5,0,4,0,22, 0,19,0x35,17, 9,0,4,0x35,12, 0x35,3,0x19,1,0, 0x35,5,0x19,0,3,8,1,0);
+        send(64, 6,0,5,0,13, 0x35,3,0x19,0,3, 0,24, 0x35,3,9,0,4,0);
+        expect(321, 7,0,5,0,24, 0,21,0x35,19,0x35,17, 9,0,4,0x35,12, 0x35,3,0x19,1,0, 0x35,5,0x19,0,3,8,1,0);
+        send(64, 4,0,6,0,12, 0,1,0,2,0,24, 0x35,3,10,0,4,0);
+        expect(321, 1,0,6,0,2, 0,3); // truncated range
+        send(1, 2,5,4,0, 25,0,65,1);
+        expect(1, 3,5,8,0, 0,0,65,1,2,0,0,0);
+        check(replies.isEmpty());
     }
 
     private void accessoryDiscovery() throws IOException {
@@ -335,6 +387,9 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
     }
 
     public static void main(String[] args) throws IOException, InterruptedException {
+        reader(0);
+        reader(1537);
+        reader(65536); // a stalled owner ends the stream at the queue limit
         decode(true, -517,871,-272,1055,-86,1209,-1,1315,34,1373);
         decode(false, 120,-476,356,-368,532,-303,606,-279,631,-292);
         BluetoothSinkTest test = new BluetoothSinkTest(false);
@@ -344,6 +399,9 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         accessory.accessoryDiscovery();
         accessory.accessoryStream();
         accessory.stream();
+        BluetoothSinkTest serial = new BluetoothSinkTest(true, false);
+        serial.serialOnly();
+        serial.accessoryStream();
         System.out.println("BluetoothSinkTest: ok");
     }
 }

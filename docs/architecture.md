@@ -521,17 +521,36 @@ its actual routes before each write. Android controls encoding and
 transmission to the physical headset. This covers media playback only.
 There is no call audio, microphone, AVRCP or LE Audio support.
 
-`BluetoothSink` can also model the accessory end of Wireless iAP2 for
-CarPlay. When supplied an accessory factory it answers guest SDP queries
-for a second service and accepts a guest-initiated, credit-based RFCOMM
-connection on server channel 1. Each connection owns a separate byte
-stream. The sink and its callbacks run on one thread. Readers must post
-data and EOF to that thread with the port they received on open. Closing
-a connection invalidates its port and discards its pending bytes. An EOF
-from an earlier reader cannot disconnect the replacement channel.
-The Android media route supplies no factory and advertises only
-the audio sink. `BluetoothSinkTest` exercises both configurations using
-in-memory packets. Connecting a physical head unit remains separate work.
+#### Wireless iAP2 over Bluetooth
+
+On Android 16 or later, add `--carplay-bluetooth` to the phone's
+`ikernel.args` and restart the guest. The option requires the existing
+Nearby devices permission, a regular iPhone boot and a head unit already
+paired with Android. It enables the Bluetooth transport only. Display
+output and the switch to a wireless network require separate support.
+
+1. Open **Settings → Bluetooth** in the guest. A foreground Classic inquiry
+   following panel input opens a secure Wireless iAP service for up to
+   45 seconds. Start a connection from the head unit as the page opens.
+2. The panel waits up to five seconds after the initial inquiry interval
+   for that connection. It reports the incoming paired device with its
+   actual Class of Device. Tap its row while the page is in front. The
+   selection must follow the report and match the same socket and peer.
+3. Guest confirmation or a saved association still goes through
+   `bluetoothd`. The panel sends a separate `S` marker on the paging socket
+   before the name and class. After the controller's `?` it rechecks the
+   bond and the secure RFCOMM socket and replies with `S` and the observed
+   encryption key size. Android 16 may have established the encrypted
+   link before the panel registered for broadcasts. In that case the
+   panel sends zero for unknown and the controller reports the size
+   query as unsupported.
+
+This connection advertises only the Wireless iAP accessory service over
+SDP. The guest opens RFCOMM channel 1 with credit-based flow control.
+The panel passes the byte stream through unchanged. A bounded socket
+reader hands data and EOF to the sink thread. Closing the channel,
+losing focus or ending the boot retires the stream. `BluetoothSinkTest`
+exercises the protocol and reader with in-memory packets.
 
 #### Low energy discovery
 
