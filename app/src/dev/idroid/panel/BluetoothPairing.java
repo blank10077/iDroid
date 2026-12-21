@@ -54,12 +54,14 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     // Called only for a foreground Classic inquiry following local input.
-    void startCarInquiry() {
+    void startCarInquiry(LocalSocket controller) {
         if (Build.VERSION.SDK_INT < 36 || !focused || !activity.hasWindowFocus()
-                || !Kernel.carPlayBluetooth() || !BluetoothLink.permitted(activity)) return;
-        if (carInquiry != null && carInquiry.active()) return;
+                || !Kernel.carPlayBluetooth() || !BluetoothLink.permitted(activity)) {
+            close(controller);
+            return;
+        }
         stopCarInquiry();
-        carInquiry = new BluetoothCarPlay(activity);
+        carInquiry = new BluetoothCarPlay(activity, controller);
         carInquiry.listen();
     }
 
@@ -68,9 +70,9 @@ final class BluetoothPairing extends BroadcastReceiver {
         carInquiry = null;
     }
 
-    byte[] carRecord() {
+    BluetoothCarPlay.Candidate carCandidate() {
         BluetoothCarPlay inquiry = carInquiry;
-        return inquiry == null ? null : inquiry.record();
+        return inquiry == null ? null : inquiry.candidate();
     }
 
     private boolean open() throws ErrnoException {
@@ -94,8 +96,9 @@ final class BluetoothPairing extends BroadcastReceiver {
         boolean routed = audio.routed(request, requestedAt);
         BluetoothCarPlay.Session incoming = null;
         try {
-            if (carInquiry != null && routed && activity.hasWindowFocus()
-                    && SystemClock.elapsedRealtime() - requestedAt <= 1500) incoming = carInquiry.take(request);
+            if (carInquiry != null && activity.hasWindowFocus()
+                    && SystemClock.elapsedRealtime() - requestedAt <= 1500)
+                incoming = carInquiry.take(audio, request, requestedAt);
         } catch (RuntimeException unavailable) {
             stopCarInquiry();
         }
