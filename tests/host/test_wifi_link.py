@@ -224,6 +224,54 @@ public class WifiReplay {
         return s;
     }
 
+    static void identity(LocalSocket socket, String ssid, byte[] bssid) throws Exception {
+        ByteBuffer b = report(socket, true);
+        byte[] name = ssid.getBytes(StandardCharsets.UTF_8);
+        // Check all 32 bytes so a shorter placeholder cannot leave a
+        // suffix of the original SSID on the wire.
+        if (b.getInt(36) != name.length ||
+                !Arrays.equals(Arrays.copyOfRange(b.array(), 40, 72), Arrays.copyOf(name, 32)))
+            throw new AssertionError("wrong display SSID or padding");
+        if (!Arrays.equals(Arrays.copyOfRange(b.array(), 72, 78), bssid))
+            throw new AssertionError("wrong display BSSID");
+    }
+
+    static void displayPrivacy(boolean cached, boolean locationOff, boolean reconnect) throws Exception {
+        byte[] fallback = {2, (byte) 0xd2, 0x7a, 0, 0, 2};
+        byte[] address = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
+        CarPlay.Link display = new CarPlay.Link();
+        display.ssid = "synthetic-handoff-name";
+        display.caps = new NetworkCapabilities();
+        display.props = new LinkProperties();
+        display.peer = new byte[]{(byte) 192, 0, 2, 7};
+        display.session = 17;
+        String name = "synthetic-display-name";
+        if (cached) {
+            WifiInfo info = new WifiInfo();
+            info.ssid = "\"" + name + "\"";
+            info.bssid = "02:11:22:33:44:55";
+            display.caps.info = info;
+        }
+        CarPlay.display = display;
+        app.fine = true;
+        app.wm.duringInfo = () -> { throw new AssertionError("queried the default Wi-Fi network"); };
+        WifiLink.start(app);
+        LocalSocket s = take(LocalSocket.opened);
+        identity(s, cached ? name : display.ssid, cached ? address : fallback);
+        take(s.packets); // initial scan table
+
+        // No capabilities callback: the old WifiInfo is still readable.
+        if (locationOff) app.location.enabled = false;
+        else app.fine = false;
+        if (reconnect) {
+            s.close(); // the very first replay must be safe without an explicit refresh
+            s = take(LocalSocket.opened);
+        } else {
+            WifiLink.refresh();
+        }
+        identity(s, "Android Wi-Fi", fallback);
+    }
+
     static void await(CountDownLatch latch) {
         try {
             if (!latch.await(5, TimeUnit.SECONDS)) throw new AssertionError("blocked lifecycle");
@@ -275,54 +323,6 @@ public class WifiReplay {
             callback.get(5, TimeUnit.SECONDS);
         }
         report(s, true);
-    }
-
-    static void identity(LocalSocket socket, String ssid, byte[] bssid) throws Exception {
-        ByteBuffer b = report(socket, true);
-        byte[] name = ssid.getBytes(StandardCharsets.UTF_8);
-        // Check all 32 bytes so a shorter placeholder cannot leave a
-        // suffix of the original SSID on the wire.
-        if (b.getInt(36) != name.length ||
-                !Arrays.equals(Arrays.copyOfRange(b.array(), 40, 72), Arrays.copyOf(name, 32)))
-            throw new AssertionError("wrong display SSID or padding");
-        if (!Arrays.equals(Arrays.copyOfRange(b.array(), 72, 78), bssid))
-            throw new AssertionError("wrong display BSSID");
-    }
-
-    static void displayPrivacy(boolean cached, boolean locationOff, boolean reconnect) throws Exception {
-        byte[] fallback = {2, (byte) 0xd2, 0x7a, 0, 0, 2};
-        byte[] address = {2, 0x11, 0x22, 0x33, 0x44, 0x55};
-        CarPlay.Link display = new CarPlay.Link();
-        display.ssid = "synthetic-handoff-name";
-        display.caps = new NetworkCapabilities();
-        display.props = new LinkProperties();
-        display.peer = new byte[]{(byte) 192, 0, 2, 7};
-        display.session = 17;
-        String name = "synthetic-display-name";
-        if (cached) {
-            WifiInfo info = new WifiInfo();
-            info.ssid = "\"" + name + "\"";
-            info.bssid = "02:11:22:33:44:55";
-            display.caps.info = info;
-        }
-        CarPlay.display = display;
-        app.fine = true;
-        app.wm.duringInfo = () -> { throw new AssertionError("queried the default Wi-Fi network"); };
-        WifiLink.start(app);
-        LocalSocket s = take(LocalSocket.opened);
-        identity(s, cached ? name : display.ssid, cached ? address : fallback);
-        take(s.packets); // initial scan table
-
-        // No capabilities callback: the old WifiInfo is still readable.
-        if (locationOff) app.location.enabled = false;
-        else app.fine = false;
-        if (reconnect) {
-            s.close(); // the very first replay must be safe without an explicit refresh
-            s = take(LocalSocket.opened);
-        } else {
-            WifiLink.refresh();
-        }
-        identity(s, "Android Wi-Fi", fallback);
     }
 
     public static void main(String[] args) throws Exception {
