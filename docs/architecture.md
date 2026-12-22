@@ -582,8 +582,9 @@ The normal default network remains under Android's control. The mDNS
 responder chooses its source per datagram.
 
 The option also restores the phone's CarPlay launch jobs through
-`fwprep job -carplay`. The display plug-in is available to `airplayd`
-on this boot. The phone's separate HEVC mirroring and camera paths
+`fwprep job -carplay` and exposes `/dev/idroid-carplay-encoder` to
+`airplayd` so the `H264H7.videoencoder` plug-in registers `ftvc` on
+this boot. The phone's separate HEVC mirroring and camera paths
 continue to use their existing devices.
 
 #### Low energy discovery
@@ -767,12 +768,12 @@ and malformed names. A standalone guest does not run the system daemons.
 | `fw/` | `isa_census.py` (which instructions the firmware's cache uses) |
 | `tools/fwprep/` | firmware preparation (Go), on device and host alike: AEA/APFS extraction, shared cache (`cache.go`), IOKit registry (`registry.go`), Data volume (`data.go`), launchd job cache (`launchd.go`); built by `scripts/build-fwprep.sh` |
 | `tools/` | `panel.py` (panel and audio link client), `display-relay.c`, `gen_logo.py`, `gen_mig_names.py`, `gen_trap_names.py` |
-| `guest/airplay/` | hardware HEVC encoder for screen mirroring to an AirPlay receiver ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
+| `guest/airplay/` | VideoToolbox encoder plug-in (`H264H7.videoencoder`) for AirPlay HEVC mirroring and opt-in CarPlay `ftvc` ([guest/airplay/README.md](../guest/airplay/README.md), `scripts/build-airplay.sh`) |
 | `guest/audio/` | speaker and actuator driver loaded by iOS's audio server (built with the iOS SDK, `arm64e`) |
 | `guest/dns/` | IPv4 DNS bridge (`idroid-dns`) for libc and `Network.framework` (`scripts/build-dns.sh`) |
 | `guest/gamepad/` | GameController HID feedback plugin (haptics, lights, sensors) (`scripts/build-gamepad.sh`) |
 | `guest/installer/` | IPA installer daemon inside iOS (`scripts/build-installer.sh`) |
-| `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) AVC display encoder (`scripts/build-ftvc.sh --integrated`) |
+| `guest/carplay/` | [Wireless CarPlay](../guest/carplay/README.md) `ftvc` display encoder helpers (built into `H264H7.videoencoder` by `scripts/build-airplay.sh`) |
 | `guest/camera/` | Camera2 capture provider for the D27 guest (`scripts/build-camera.sh`) |
 | `guest/clipboard/` | on-demand plain-text clipboard helper between Android and iOS |
 | `guest/location/` | location daemon: the host's fixes to `locationd` as a simulated location (`scripts/build-location.sh`) |

@@ -8,9 +8,9 @@ mkdir -p "$out"
 xcrun --sdk macosx clang -O2 -Wall -Wextra -Werror \
     tests/host/ftvctimingtest.c -o "$out/ftvctimingtest"
 "$out/ftvctimingtest"
-for mode in standalone integrated; do
+for mode in factory plugin; do
   set --
-  if [ "$mode" = integrated ]; then set -- -DTEST_INTEGRATED_FTVC; fi
+  if [ "$mode" = plugin ]; then set -- -DTEST_INTEGRATED_FTVC; fi
   xcrun --sdk macosx clang -O2 -Wall -Werror -fno-objc-arc "$@" \
       -framework Foundation -framework CoreVideo -framework CoreMedia \
       -framework Accelerate -framework VideoToolbox \

@@ -3,6 +3,7 @@
 // unit. Exercise the real pixel buffers, format descriptions and sample queue.
 #include <assert.h>
 #include <dlfcn.h>
+#include <stdlib.h>
 static void *testSymbol(void *, const char *);
 #define dlsym testSymbol
 #define IDROID_FTVC_ENCODER
@@ -10,12 +11,26 @@ static void *testSymbol(void *, const char *);
 #undef dlsym
 
 #ifdef TEST_INTEGRATED_FTVC
-// Exercise the actual display initializer. Supply a local socket in place
-// of the kernel device, checking the name and flags used at session start.
+// Exercise the actual H264H7.videoencoder entry point and CarPlay display
+// gating. Supply local stand-ins for getprogname, access and open so we verify
+// process selection, --carplay device gating and the open flags at session start.
+static const char *testProgName(void);
+static int displayAccess(const char *path, int mode);
 static int displayDevice(const char *path, int flags);
+static int hevcRegistrations;
+void registerVideoEncoder(OSType codec, NSString *identifier) {
+  assert(codec == kCMVideoCodecType_HEVC);
+  assert([identifier isEqualToString:@"com.apple.videotoolbox.videoencoder.hevc"]);
+  ++hevcRegistrations;
+}
+#define getprogname testProgName
+#define access displayAccess
 #define open displayDevice
 #import "../../guest/carplay/display.m"
+#import "../../guest/airplay/plugin.m"
 #undef open
+#undef access
+#undef getprogname
 #endif
 
 static struct Encoder state;
@@ -55,6 +70,21 @@ static int openStream(int width, int height, unsigned *fps) {
 }
 
 #ifdef TEST_INTEGRATED_FTVC
+static const char *activeProg;
+static bool carPlayAllowed;
+static int accessChecks;
+
+static const char *testProgName(void) { return activeProg; }
+
+static int displayAccess(const char *path, int mode) {
+  assert(!strcmp(path, "/dev/idroid-carplay-encoder"));
+  assert(mode == (R_OK | W_OK));
+  ++accessChecks;
+  if (carPlayAllowed) return 0;
+  errno = ENOENT;
+  return -1;
+}
+
 static int displayDevice(const char *path, int flags) {
   assert(!strcmp(path, "/dev/idroid-carplay-encoder"));
   assert(flags == (O_RDWR | O_CLOEXEC));
@@ -188,7 +218,26 @@ int main(void) {
   @autoreleasepool {
     assert(idroidRegisterFtvcEncoder(NULL) == kVTParameterErr);
 #ifdef TEST_INTEGRATED_FTVC
-    assert(factory && registrations == 1);
+    // Non-airplayd processes never register ftvc; avconferenced gets HEVC only.
+    carPlayAllowed = true;
+    activeProg = "cameracaptured";
+    H264H7EncoderRegister();
+    assert(!hevcRegistrations && !registrations && !factory && !accessChecks);
+    activeProg = "avconferenced";
+    H264H7EncoderRegister();
+    assert(hevcRegistrations == 1 && !registrations && !factory && !accessChecks);
+    // airplayd without --carplay (/dev/idroid-carplay-encoder absent) registers nothing.
+    carPlayAllowed = false;
+    activeProg = "airplayd";
+    H264H7EncoderRegister();
+    assert(hevcRegistrations == 1 && !registrations && !factory && accessChecks == 1);
+    // airplayd with --carplay registers ftvc once and stays idempotent.
+    carPlayAllowed = true;
+    H264H7EncoderRegister();
+    assert(hevcRegistrations == 1 && factory && registrations == 1 && accessChecks == 2);
+    H264H7EncoderRegister();
+    assert(hevcRegistrations == 1 && registrations == 1 && accessChecks == 3);
+    assert(!idroidRegisterCarPlayDisplay() && registrations == 1);
     assert(!idroidRegisterFtvcEncoder(openCarPlayStream) && registrations == 1);
 #else
     assert(!factory && !registrations);

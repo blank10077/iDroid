@@ -13,11 +13,11 @@ paired with Android and support Wireless iAP, a WPA2 access point and
 an IPv4 CarPlay session. Authentication remains between the guest and
 the receiver. No accessory credentials are provided by this project.
 
-1. Build the integrated plug-in before packing the APK. Add a line
-   containing `--carplay` to the phone's `files/ikernel.args`, preserving
-   other options. Restart the guest. Safe mode, custom programs, iPad and
-   Mac boots do not start a display. For Bluetooth alone use
-   `--carplay-bluetooth` instead.
+1. Build the VideoToolbox encoder plug-in (`scripts/build-airplay.sh`)
+   before packing the APK. Add a line containing `--carplay` to the
+   phone's `files/ikernel.args`, preserving other options. Restart the
+   guest. Safe mode, custom programs, iPad and Mac boots do not start a
+   display. For Bluetooth alone use `--carplay-bluetooth` instead.
 2. Enable Bluetooth and Wi-Fi on Android. Allow Nearby devices and
    precise location while using the app, and turn on location services
    so Android can provide the network identity to the guest. A VPN can
@@ -49,23 +49,23 @@ Galaxy S25+ running Android 16 with a Xiaomi TV receiver. The reverse
 RFCOMM role has protocol tests. Factory automotive receivers and
 wireless audio routing have not been verified.
 
-## Integrated build
+## Build and plug-in loading
 
-Run `scripts/build-ftvc.sh --integrated` with Xcode's iPhoneOS SDK.
+The CarPlay `ftvc` encoder is built into `build/guest-airplay/H264H7.videoencoder`
+by `scripts/build-airplay.sh` alongside the AirPlay HEVC mirroring encoder.
 Set `IPHONEOS_SDK` to an installed SDK directory to select it explicitly.
-The output is the ad hoc signed `build/ftvc/idroid-carplay-encoder.dylib`.
-The build script does not install it or start a display session.
 
-For a CarPlay-enabled iPhone boot, the app provides this plugin at
-`/usr/libexec/idroid-carplay-encoder.dylib`. The kernel selects the
-installed file only for `/usr/libexec/airplayd`, respecting an explicit
-developer library override. The plugin registers only `ftvc` with
-VideoToolbox. Opening an encoder session connects to the dedicated
-`/dev/idroid-carplay-encoder` device. The device independently checks the
-boot option, iPhone identity, executable and read/write access. The
-kernel selects mode 8 on the same-UID `camera.sock` before returning
-the stream. All camera capture devices remain exclusive to
-`cameracaptured`.
+The app installs `H264H7.videoencoder` at
+`/System/Library/VideoEncoders/H264H7.videoencoder`, which VideoToolbox
+loads natively when `airplayd` looks up `ftvc` (no `DYLD_INSERT_LIBRARIES`
+injection is needed). `H264H7EncoderRegister()` checks both the process
+name (`airplayd`) and `access("/dev/idroid-carplay-encoder", R_OK | W_OK)`.
+The kernel exposes and opens `/dev/idroid-carplay-encoder` only when
+`--carplay` is active on an iPhone guest and the caller is
+`/usr/libexec/airplayd`, so boots without `--carplay` do not register
+`ftvc`. Opening an encoder session selects mode 8 on the same-UID
+`camera.sock` before returning the stream. All camera capture devices
+remain exclusive to `cameracaptured`.
 
 The wire format follows [camera mode 8](../camera/README.md#hardware-avc-recording).
 Android receives the width and height, then sends SPS and PPS lengths
@@ -82,23 +82,14 @@ An existing clock wins. The Android mode 8 encoder runs at a nominal
 30 fps. Display hints such as an expected rate of 60 fps do not
 reconfigure the codec. The plugin also honors per-frame sync requests.
 
-## Standalone build
-
-Run `scripts/build-ftvc.sh` without arguments for
-`build/ftvc/idroid-ftvc.dylib`. The standalone library has no initializer.
-Its host calls `idroidRegisterFtvcEncoder` from [ftvc.h](ftvc.h) with
-a process-lifetime factory for authorized streams. On success the
-factory transfers ownership of a fresh, connected encoder socket and
-reports the nominal frame rate. It can decline a session by returning
--1. Repeating registration with the same factory is safe.
-
 ## Verification
 
 Run `scripts/test-ftvc.sh` on macOS with Command Line Tools. The C test
 covers clock insertion, escaping, alignment, truncation and bounds.
-Both Objective-C builds use local sockets, real Core Video buffers and
-Core Media samples with stand-ins for private registration and object
-allocation. The integrated test supplies a local socket in place of
-the guest device and checks the requested path and flags. It covers
-frame timing, keyframes, dependent frames and session teardown.
-These tests do not require or exercise an Android device or head unit.
+Both Objective-C test builds use local sockets, real Core Video buffers
+and Core Media samples with stand-ins for private registration and
+object allocation. The plug-in test exercises `H264H7EncoderRegister()`
+process selection, `/dev/idroid-carplay-encoder` access gating, and
+session open flags alongside frame timing, keyframes, dependent frames
+and session teardown. These tests do not require or exercise an Android
+device or head unit.

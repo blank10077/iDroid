@@ -8,10 +8,12 @@
 // The wire format after opening is the AVC camera mode 8 payload.
 typedef int (*IDroidFtvcOpen)(int width, int height, unsigned *fps);
 
-// Call once from the display owner. The callback must remain valid for the
-// process lifetime. Only the integrated target supplies its own factory.
+// Register the ftvc encoder with the given process-lifetime stream factory.
 #ifdef __cplusplus
-extern "C"
+extern "C" {
 #endif
-__attribute__((visibility("default")))
 OSStatus idroidRegisterFtvcEncoder(IDroidFtvcOpen openStream);
+OSStatus idroidRegisterCarPlayDisplay(void);
+#ifdef __cplusplus
+}
+#endif

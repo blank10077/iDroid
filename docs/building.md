@@ -46,8 +46,7 @@ Build each component and pack the APK:
 ```sh
 scripts/build.sh            # ikernel                   -> build/android/ikernel
 scripts/build-camera.sh     # Camera2 guest provider  -> build/camera
-scripts/build-ftvc.sh --integrated  # optional CarPlay encoder -> build/ftvc
-scripts/build-airplay.sh    # screen mirroring encoder  -> build/guest-airplay
+scripts/build-airplay.sh    # AirPlay HEVC + CarPlay ftvc encoder -> build/guest-airplay
 scripts/build-audio.sh      # the speaker's driver      -> build/guest-audio
 scripts/build-gamepad.sh    # controller feedback      -> build/guest-gamepad
 scripts/build-dns.sh        # DNS for Network.framework -> build/guest-dns

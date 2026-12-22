@@ -340,6 +340,10 @@ Sys open_screen_encoder(int flags) {
   return open_bridge(flags, "camera.sock", 9);
 }
 
+bool carplay_encoder_allowed() {
+  return g_carplay && identity::phone() && !strcmp(g_exe_path, "/usr/libexec/airplayd");
+}
+
 // The actuator (guest/audio): the waveform of iOS's haptics, to the app that has a motor to
 // play it on. The app listens while it is on the screen, and the driver opens this each time
 // iOS starts the actuator: with no app there the haptics go nowhere. Each write is one IO
@@ -960,8 +964,7 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
   // An opted-in display has its own encoder-only device. Select mode 8
   // before returning the socket. Camera capture nodes remain camera-only.
   if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
-    if (!g_carplay || !identity::phone() || strcmp(g_exe_path, "/usr/libexec/airplayd") ||
-        (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
+    if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
     return open_bridge(lflags, "camera.sock", 8);
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
@@ -3244,6 +3247,10 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (disk_node(hp, &raw, &rdev, nullptr)) return Sys::ok();
       int amode = static_cast<int>(n == B_access ? a[1] : a[2]) & 7;
       if (!strcmp(hp, torch::kDevice)) {
+        return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
+      }
+      if (!strcmp(hp, "/dev/idroid-carplay-encoder")) {
+        if (!carplay_encoder_allowed()) return Sys::fail(d::ENOENT_);
         return (amode & X_OK) ? Sys::fail(d::EACCES_) : Sys::ok();
       }
       if ((amode & W_OK) && d::is_read_only_host_path(hp)) return Sys::fail(d::EROFS_);
