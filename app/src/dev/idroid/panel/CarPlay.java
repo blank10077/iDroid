@@ -130,7 +130,7 @@ final class CarPlay {
     private void onLocalOnlyFailure(WifiNetworkSpecifier spec, int failureReason) {
         Request req = request;
         if (current != this || req == null || !req.active() || req.pending != null
-                || spec == null || !spec.equals(req.spec)) return;
+                || spec == null || req.spec == null || !spec.equals(req.spec)) return;
         req.failureSeen = true;
         if (req.unavailableWait != null) {
             main.removeCallbacks(req.unavailableWait);
@@ -311,7 +311,13 @@ final class CarPlay {
                 && request.security == effectiveSec
                 && Arrays.equals(request.peer, peer)) {
             synchronized (joinLock) {
-                if (handoff != null) handoff.joined = request;
+                if (handoff != null) {
+                    if (request.handoff != null && request.handoff != handoff) {
+                        request.handoff.joined = null;
+                    }
+                    request.handoff = handoff;
+                    handoff.joined = request;
+                }
             }
             return;
         }
@@ -337,6 +343,9 @@ final class CarPlay {
             Request next = new Request(handoff, ssid, peer == null ? passphrase : null, peer, hidden,
                     effectiveSec, retryStep, spec, req);
             synchronized (joinLock) {
+                if (old != null && old.handoff != null && old.handoff != handoff) {
+                    old.handoff.joined = null;
+                }
                 request = next;
                 link = null;
                 if (handoff != null) handoff.joined = next;
@@ -354,6 +363,9 @@ final class CarPlay {
     private void release(Request expected) {
         synchronized (joinLock) {
             if (expected == null || request != expected) return;
+            if (expected.handoff != null && expected.handoff.joined == expected) {
+                expected.handoff.joined = null;
+            }
             request = null;
             link = null;
         }
@@ -372,6 +384,7 @@ final class CarPlay {
             expected.unavailableWait = null;
         }
         expected.passphrase = null;
+        expected.spec = null;
         NetworkRequest hadPending = expected.pending;
         expected.pending = null;
         if (hadPending == null) {
@@ -406,14 +419,14 @@ final class CarPlay {
     }
 
     private final class Request extends ConnectivityManager.NetworkCallback {
-        final Handoff handoff;
+        Handoff handoff;
         final String ssid;
         String passphrase;
         final byte[] peer;
         final boolean hidden;
         final int security;
         final int retryStep;
-        final WifiNetworkSpecifier spec;
+        WifiNetworkSpecifier spec;
         Network network;
         NetworkCapabilities caps;
         LinkProperties props;
@@ -463,6 +476,7 @@ final class CarPlay {
                 return;
             }
             network = n;
+            spec = null;
             waitForAddress();
         }
 
@@ -503,6 +517,7 @@ final class CarPlay {
                 main.removeCallbacks(expiry);
                 waiting = false;
                 passphrase = null;
+                spec = null;
                 lastReadySsid = ssid;
                 lastReadyHidden = hidden;
                 if (link == null) Log.i(TAG, "Head unit network ready");
