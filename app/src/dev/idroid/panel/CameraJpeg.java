@@ -5,9 +5,11 @@ package dev.idroid.panel;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
 import android.graphics.Canvas;
+import android.graphics.ColorSpace;
 import android.graphics.Matrix;
 import android.graphics.Paint;
 import android.media.ExifInterface;
+import android.os.Build;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -87,12 +89,21 @@ final class CameraJpeg {
 
     private static native boolean bitmapToNv12Native(Bitmap bitmap, byte[] dst, int headerBytes);
 
+    // Bitmap.getPixels() converts wide-gamut bitmaps (e.g. Display P3) to sRGB, whereas
+    // AndroidBitmap_lockPixels() exposes the stored channels directly. Restrict the native
+    // path to sRGB bitmaps so wide-gamut JPEGs keep the exact Java color conversion.
+    static boolean isSrgb(Bitmap bitmap) {
+        if (Build.VERSION.SDK_INT < 26) return false;
+        ColorSpace cs = bitmap.getColorSpace();
+        return cs != null && cs.equals(ColorSpace.get(ColorSpace.Named.SRGB));
+    }
+
     private static byte[] bitmapToNv12Frame(Bitmap bitmap, long timestampNs) {
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         byte[] frame = new byte[HEADER_BYTES + w * h * 3 / 2];
         frame[0] = 1;
         ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).putLong(1, timestampNs);
-        if (DisplayLink.LOADED) {
+        if (DisplayLink.LOADED && isSrgb(bitmap)) {
             try {
                 if (bitmapToNv12Native(bitmap, frame, HEADER_BYTES)) return frame;
             } catch (UnsatisfiedLinkError ignored) {}

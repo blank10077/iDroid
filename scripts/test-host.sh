@@ -17,6 +17,7 @@ sh tests/host/triagelogtest.sh
 PREBUILT_TESTS="
   bluetoothaudiotest
   bluetoothtest
+  camerapacktest
   credtest
   deviceidtest
   displaygeometrytest
@@ -146,6 +147,7 @@ HOST_TESTS="
   vmfixedclaimtest
   qosnicetest
   stacklayouttest
+  camerapacktest
 "
 
 have_prebuilt_tests() {
@@ -332,6 +334,8 @@ if [ -x "$CXX" ]; then
   link_test fseventsidtest tests/host/fseventsidtest.cpp
   link_test qosnicetest    tests/host/qosnicetest.cpp
   link_test stacklayouttest tests/host/stacklayouttest.cpp
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    tests/host/camerapacktest.c -o build/host/camerapacktest
   wait_pool
   rm -rf "$OBJ"
 elif [ "$1" = build ] || [ "$TARGET" != local ]; then
@@ -725,6 +729,9 @@ if [ "$TARGET" = local ] && [ ! -x build/host/stacklayouttest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/stacklayouttest.cpp -o build/host/stacklayouttest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/camerapacktest ]; then
+  "${CC_HOST:-cc}" -std=gnu11 -O2 tests/host/camerapacktest.c -o build/host/camerapacktest
 fi
 # Exercise the native Linux workqueue and its guest upcall, with no firmware.
 build_workqtest() {

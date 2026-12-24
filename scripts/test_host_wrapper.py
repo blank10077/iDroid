@@ -119,6 +119,7 @@ EXPECTED_HOST_ORDER = [
     "vmfixedclaimtest",
     "qosnicetest",
     "stacklayouttest",
+    "camerapacktest",
     "workqtest",
     "locktest",
 ]
