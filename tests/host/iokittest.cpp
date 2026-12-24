@@ -1656,6 +1656,82 @@ static void test_carplay_controls() {
            pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
   }
   expect("close touch H", hid_request(2816, mig::Kobj::kIoConnect, touch_h).ret, 0);
+
+  // 9. Reverse overlapping reconnect: touchscreen A and controls A are open, touchscreen B
+  //    registers with a newer displayUUID, then UUID-less controls B register BEFORE controls A
+  //    close. Controls B must inherit B's UUID, start a new controls generation, publish B's
+  //    UUID even after A closes, and reject late reports from stale controls A.
+  auto touch_i1 = open_res();
+  auto ctrl_i1 = open_res();
+  auto touch_i2 = open_res();
+  auto ctrl_i2 = open_res();
+  const char* uuid_i1 = "44444444-7777-4000-8000-0123456789ab";
+  const char* uuid_i2 = "55555555-8888-4000-8000-0123456789ab";
+  expect("create touch I1 (display A)", create_hid(touch_i1, touch_desc, uuid_i1), 0);
+  expect("create ctrl I1 (display A)",
+         create_hid(ctrl_i1, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), uuid_i1), 0);
+  expect("create touch I2 (display B)", create_hid(touch_i2, touch_desc, uuid_i2), 0);
+  expect("create UUID-less ctrl I2 (display B) before closing ctrl I1",
+         create_hid(ctrl_i2, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), nullptr), 0);
+  // Stale ctrl I1 submits a late Play/Pause press + release; must be rejected by the new generation.
+  expect("late report from stale ctrl I1 press", send_ctrl(ctrl_i1, 0x01, 0), no_device);
+  expect("late report from stale ctrl I1 release", send_ctrl(ctrl_i1, 0x00, 0), no_device);
+  // Close A before spawning backboardd so B must stay published with display B's UUID.
+  expect("close ctrl I1", hid_request(2816, mig::Kobj::kIoConnect, ctrl_i1).ret, 0);
+  expect("close touch I1", hid_request(2816, mig::Kobj::kIoConnect, touch_i1).ret, 0);
+  // Active ctrl I2 submits Next Track press + scroll + release.
+  expect("ctrl I2 active press + scroll", send_ctrl(ctrl_i2, 0x02, 1), 0);
+  expect("ctrl I2 active release", send_ctrl(ctrl_i2, 0x00, 0), 0);
+  {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, ctrl_b_match, ctrl_a_match;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(ctrl_b_match,
+              "<dict><key>Product</key><string>CarPlay Controls</string>"
+              "<key>displayUUID</key><string>55555555-8888-4000-8000-0123456789ab</string></dict>");
+      putCStr(ctrl_a_match,
+              "<dict><key>Product</key><string>CarPlay Controls</string>"
+              "<key>displayUUID</key><string>44444444-7777-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_b_match) == ~0ull) usleep(1000);
+      const uint64_t ctrl_obj = ipc::g_last_io_object;
+      if (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_a_match) != ~0ull) _exit(3);
+      uint64_t qconn = 0;
+      uint32_t* q = open_hid_queue(ctrl_obj, qconn);
+      if (!q || hid_request(2818, mig::Kobj::kIoConnect, qconn).ret) _exit(4);
+      int scrolls = 0, downs = 0, ups = 0, stale_play = 0;
+      for (int wait = 0; wait < 200 && (scrolls < 1 || downs < 1 || ups < 1); ++wait) {
+        uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+        scrolls = downs = ups = stale_play = 0;
+        while (at < end) {
+          const uint32_t* e = q + 3 + at / 4;
+          uint32_t sz = e[0];
+          uint32_t type = e[9];
+          if (type == 6) ++scrolls;
+          else if (type == 3) {
+            if (e[12] == 0xcd) ++stale_play;  // Play/Pause from stale ctrl I1 must never arrive
+            if (e[13]) ++downs;
+            else ++ups;
+          }
+          at += 4 + sz;
+        }
+        if (scrolls < 1 || downs < 1 || ups < 1) usleep(5000);
+      }
+      _exit((scrolls == 1 && downs == 1 && ups == 1 && stale_play == 0) ? 0 : 5);
+    }
+    int status = 0;
+    expect("UUID-less controls B follow newer touchscreen B, publish B UUID, and reject stale A reports",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+  expect("close touch I2", hid_request(2816, mig::Kobj::kIoConnect, touch_i2).ret, 0);
+  expect("close ctrl I2", hid_request(2816, mig::Kobj::kIoConnect, ctrl_i2).ret, 0);
   g_exe_path[0] = 0;
 }
 

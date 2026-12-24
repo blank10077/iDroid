@@ -5139,6 +5139,7 @@ struct ButtonReports {
   carplay::TouchQueue touches;
   hostlink::DeviceInfo controls_display;
   carplay::ControlQueue controls;
+  int controls_touch_source;
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
@@ -5633,15 +5634,20 @@ int32_t create_car_touch(Connection& cn, const Value& props, const Value& descri
   touch->layout = layout;
   const int32_t self = proc::self_pid();
   shm::Hold hold(g_buttons->lock);
-  touch->source = g_buttons->touches.attach(self);
+  const int touch_source = g_buttons->touches.attach(self);
+  touch->source = touch_source;
   cn.car_touch = std::move(touch);
   g_buttons->display = display;
   // If this producer registered CarPlayControls before the touchscreen without a
   // displayUUID, propagate the live display UUID now so backboardd routes controls.
-  if (g_buttons->controls.source && g_buttons->controls.producer_pid == self &&
-      !g_buttons->controls_display.uuid[0]) {
-    memcpy(g_buttons->controls_display.uuid, display.uuid, sizeof g_buttons->controls_display.uuid);
-    g_buttons->controls.publish();
+  if (g_buttons->controls.source && g_buttons->controls.producer_pid == self) {
+    if (!g_buttons->controls_display.uuid[0]) {
+      memcpy(g_buttons->controls_display.uuid, display.uuid, sizeof g_buttons->controls_display.uuid);
+      g_buttons->controls_touch_source = touch_source;
+      g_buttons->controls.publish();
+    } else if (strcmp(g_buttons->controls_display.uuid, display.uuid) == 0) {
+      g_buttons->controls_touch_source = touch_source;
+    }
   }
   shm::wake_all(&g_buttons->changed);
   return 0;
@@ -5677,26 +5683,36 @@ int32_t create_car_buttons(Connection& cn, const Value& props, const Value& desc
     const int32_t self = proc::self_pid();
     const bool same_owner_active =
         g_buttons->controls.source != 0 && g_buttons->controls.producer_pid == self;
-    // Inherit displayUUID from an active same-producer touchscreen only when no
-    // same-owner controls UUID is already established. Never let an inherited
-    // UUID from an outgoing touchscreen replace a newer controls generation.
-    if (!has_explicit_uuid && !(same_owner_active && g_buttons->controls_display.uuid[0]) &&
+    const bool active_touch =
         g_buttons->touches.source != 0 && g_buttons->touches.producer_pid == self &&
-        g_buttons->display.uuid[0]) {
+        g_buttons->display.uuid[0] != 0;
+    const int active_touch_source = active_touch ? g_buttons->touches.source : 0;
+    const bool newer_touch = active_touch && active_touch_source != g_buttons->controls_touch_source;
+    // Inherit displayUUID from an active same-producer touchscreen when no same-owner
+    // controls UUID is established, or when a newer touchscreen generation supersedes
+    // the touchscreen associated with the current controls binding. Never let an older
+    // outgoing touchscreen override explicitly registered newer controls.
+    if (!has_explicit_uuid && active_touch &&
+        (!(same_owner_active && g_buttons->controls_display.uuid[0]) || newer_touch)) {
       memcpy(ctrl.uuid, g_buttons->display.uuid, sizeof ctrl.uuid);
     }
-    // A different explicit displayUUID from the same producer PID starts a new
-    // replacement display generation so old controls cannot keep submitting to it.
+    // A different displayUUID from the same producer PID starts a replacement controls
+    // generation when it came from an explicit displayUUID or a newer touchscreen.
     const bool display_replaced =
-        same_owner_active && has_explicit_uuid && g_buttons->controls_display.uuid[0] != 0 &&
+        same_owner_active && (has_explicit_uuid || newer_touch) &&
+        g_buttons->controls_display.uuid[0] != 0 && ctrl.uuid[0] != 0 &&
         strcmp(g_buttons->controls_display.uuid, ctrl.uuid) != 0;
     bool first_for_owner = false;
     buttons->owner_gen = g_buttons->controls.attach(self, &first_for_owner, display_replaced);
     if (first_for_owner || !g_buttons->controls.source ||
         (!g_buttons->controls_display.uuid[0] && ctrl.uuid[0])) {
       g_buttons->controls_display = ctrl;
+      g_buttons->controls_touch_source = active_touch_source;
       g_buttons->controls.publish();
       shm::wake_all(&g_buttons->changed);
+    } else if (newer_touch && ctrl.uuid[0] &&
+               strcmp(g_buttons->controls_display.uuid, ctrl.uuid) == 0) {
+      g_buttons->controls_touch_source = active_touch_source;
     }
   }
   cn.car_buttons = std::move(buttons);
@@ -5724,6 +5740,7 @@ void close_user_device(Connection& cn) {
       }
       g_buttons->controls.detach(gen, [] {
         g_buttons->controls_display = {};
+        g_buttons->controls_touch_source = 0;
         shm::wake_all(&g_buttons->changed);
       });
     }
@@ -5921,6 +5938,7 @@ void release_process(int32_t pid) {
   });
   g_buttons->controls.release_process(pid, [] {
     g_buttons->controls_display = {};
+    g_buttons->controls_touch_source = 0;
     shm::wake_all(&g_buttons->changed);
   });
 }
