@@ -509,7 +509,8 @@ struct Node {
   int mouse = -1;
   int gamepad = -1;
   bool car_touch = false;
-  bool hotplug() const { return car_touch || keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
+  bool car_controls = false;
+  bool hotplug() const { return car_touch || car_controls || keyboard >= 0 || mouse >= 0 || gamepad >= 0; }
   std::vector<int> children;
   std::string socket;  // a package's service (iokit_package.h): where its daemon listens
 };
@@ -565,12 +566,15 @@ constexpr const char* kHidAccelKeys[HidParams::kCount] = {
 };
 GamepadSlot g_gamepads[hostlink::kGamepads];
 
-// Only this slot uses these two flags in DeviceInfo.
+// Only these slots use these two flags in DeviceInfo.
 constexpr uint32_t kCarApproved = 2, kCarHasApproval = 4;
-InputSlot g_car_touch;
+InputSlot g_car_touch, g_car_controls;
+std::deque<carplay::TouchFrame> g_car_touch_pending;  // g_hid_lock
+std::vector<uint32_t> g_car_controls_held;            // page << 16 | usage; g_hid_lock
 
 InputSlot& input_slot(const Node& n) {
   if (n.car_touch) return g_car_touch;
+  if (n.car_controls) return g_car_controls;
   if (n.keyboard >= 0) return g_keyboards[n.keyboard];
   if (n.gamepad >= 0) return g_gamepads[n.gamepad];
   return g_mice[n.mouse];
@@ -580,6 +584,8 @@ struct InputRegistry {
   shm::Lock lock;
   hostlink::DeviceInfo car_touch;
   uint32_t car_generation = 0;
+  hostlink::DeviceInfo car_controls;
+  uint32_t car_controls_generation = 0;
   hostlink::DeviceInfo keyboards[hostlink::kKeyboards], mice[hostlink::kMice];
   hostlink::DeviceInfo gamepads[hostlink::kGamepads];
   uint32_t pad_generation[hostlink::kGamepads]{};
@@ -589,12 +595,14 @@ struct InputRegistry {
 
   uint32_t& generation(const Node& n) {
     if (n.car_touch) return car_generation;
+    if (n.car_controls) return car_controls_generation;
     if (n.gamepad >= 0) return pad_generation[n.gamepad];
     return n.mouse >= 0 ? mouse_generation[n.mouse] : keyboard_generation[n.keyboard];
   }
 
   hostlink::DeviceInfo& device(const Node& n) {
     if (n.car_touch) return car_touch;
+    if (n.car_controls) return car_controls;
     if (n.gamepad >= 0) return gamepads[n.gamepad];
     return n.mouse >= 0 ? mice[n.mouse] : keyboards[n.keyboard];
   }
@@ -1623,6 +1631,18 @@ void load() {
     g_nodes[car.parent].children.push_back(g_car_touch.node);
     g_nodes.push_back(std::move(car));
   }
+  if (int consumer = identity::phone() ? hid_node_of(0x0c, 1) : -1;
+      consumer >= 0 && g_nodes[consumer].parent >= 0) {
+    Node ctrl = g_nodes[consumer];
+    ctrl.name = "CarPlayControls";
+    ctrl.car_controls = true;
+    ctrl.children.clear();
+    for (const auto& node : g_nodes) ctrl.id = std::max(ctrl.id, node.id);
+    ++ctrl.id;
+    g_car_controls.node = static_cast<int>(g_nodes.size());
+    g_nodes[ctrl.parent].children.push_back(g_car_controls.node);
+    g_nodes.push_back(std::move(ctrl));
+  }
   add_package_services();  // last: a class of the system's own is never a package's
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
@@ -1776,6 +1796,38 @@ void input_properties(const Node& node, Value& props, const uint32_t* generation
     set_prop(props, "isCarPlayDevice", flag(true));
     if (info.flags & kCarHasApproval)
       set_prop(props, "isApprovedCarPlayDevice", flag(info.flags & kCarApproved));
+    return;
+  }
+  if (node.car_controls) {
+    auto str = [](const char* s) { Value v; v.t = Value::kString; v.s = s; return v; };
+    auto flag = [](bool b) { Value v; v.t = Value::kBool; v.b = b; return v; };
+    auto pair = [](uint32_t page, uint32_t usage) {
+      Value d;
+      d.t = Value::kDict;
+      d.dict.emplace_back("DeviceUsagePage", make_num(page));
+      d.dict.emplace_back("DeviceUsage", make_num(usage));
+      return d;
+    };
+    set_prop(props, "Built-In", flag(false));
+    set_prop(props, "Transport", str("AirPlay"));
+    set_prop(props, "Manufacturer", str(""));
+    set_prop(props, "Product", str(*info.name ? info.name : "CarPlay Controls"));
+    set_prop(props, "VendorID", make_num(info.vendor));
+    set_prop(props, "ProductID", make_num(info.product));
+    if (*info.uuid) set_prop(props, "displayUUID", str(info.uuid));
+    set_prop(props, "isCarPlayDevice", flag(true));
+    if (info.flags & kCarHasApproval)
+      set_prop(props, "isApprovedCarPlayDevice", flag(info.flags & kCarApproved));
+    set_prop(props, "PrimaryUsagePage", make_num(0x0cu));
+    set_prop(props, "PrimaryUsage", make_num(0x01u));
+    Value pairs;
+    pairs.t = Value::kArray;
+    pairs.arr.push_back(pair(0x0cu, 0x01u));  // Consumer Control
+    pairs.arr.push_back(pair(0x01u, 0x08u));  // Multi-axis Controller (Knob / D-Pad)
+    pairs.arr.push_back(pair(0x01u, 0x80u));  // System Control
+    pairs.arr.push_back(pair(0x0bu, 0x01u));  // Telephony
+    pairs.arr.push_back(pair(0x01u, 0x06u));  // Keyboard
+    set_prop(props, "DeviceUsagePairs", std::move(pairs));
     return;
   }
   for (auto& [key, v] : props.dict) {
@@ -2290,8 +2342,11 @@ struct Connection {
   uint32_t type;
   uint32_t generation = 0;
   bool home_button = false;
+  bool car_buttons = false;
   int car_source = 0;
   carplay::TouchLayout car_layout{};
+  carplay::ButtonLayout car_button_layout{};
+  carplay::ButtonState car_button_state{};
   uint64_t report_queue = 0;
   uint32_t* fast_path = nullptr;  // a FastPath client's mapping: u32 size, then the latest event
   int package_fd = -1;  // to the daemon of a package's service (iokit_package.h); -1: none, or lost
@@ -3464,7 +3519,7 @@ HidService* hid_service(int node) {
 HidService* hid_service_for(uint32_t page, uint32_t usage) {
   for (auto& h : g_hid)
     if (h.usage_page == page && h.usage == usage && g_nodes[h.node].keyboard < 0 &&
-        !g_nodes[h.node].car_touch) return &h;
+        !g_nodes[h.node].car_touch && !g_nodes[h.node].car_controls) return &h;
   return nullptr;
 }
 
@@ -3583,8 +3638,8 @@ constexpr uint32_t kHidOptAbsolute = 1;
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 void touch_from_host(HidService& d, uint32_t finger, uint32_t phase, float x, float y, uint64_t time_ns) {
+  if (finger >= carplay::kMaxTouchSlots || phase > 3) return;
   const bool car = g_nodes[d.node].car_touch;
-  if (finger >= (car ? 2u : 5u) || phase > 3) return;
   auto* fingers = car ? g_car_fingers : g_fingers;
   auto& f = fingers[finger];
   if ((phase == 0) == f.down) return;  // a second down, or a move or up with no contact
@@ -4009,8 +4064,8 @@ struct HidScrollEventData {  // IOHIDScrollEventData, 28 bytes
 };
 static_assert(sizeof(HidScrollEventData) == 28);
 
-void scroll_event(HidService& d, float x, float y, uint64_t timestamp) {
-  if (!(fabsf(x) < 32768 && fabsf(y) < 32768)) return;
+void scroll_event(HidService& d, float x, float y, uint64_t timestamp, float z = 0.0f) {
+  if (!(fabsf(x) < 32768 && fabsf(y) < 32768 && fabsf(z) < 32768)) return;
   struct {
     HidEventHeader h;
     HidScrollEventData e;
@@ -4022,6 +4077,7 @@ void scroll_event(HidService& d, float x, float y, uint64_t timestamp) {
   q.e.type = 6;  // scroll
   q.e.x = static_cast<int32_t>(roundf(x * 65536.f));
   q.e.y = static_cast<int32_t>(roundf(y * 65536.f));
+  q.e.z = static_cast<int32_t>(roundf(z * 65536.f));
   hid_enqueue(d, &q, sizeof q);
 }
 
@@ -4613,10 +4669,13 @@ bool report_fits(const HidService& d) {
   uint32_t free = head > tail ? head - tail : kHidQueueSize - tail + head;
   const Node& n = g_nodes[d.node];
   if (n.car_touch) {
-    // At most two changed fingers, two cancellations and one tail wrap.
-    return free > 5 * (4 + 3 * (sizeof(HidEventHeader) + sizeof(HidDigitizerEventData)));
+    // At most five changed fingers, five cancellations and one tail wrap.
+    return free > 6 * (4 + 6 * (sizeof(HidEventHeader) + sizeof(HidDigitizerEventData)));
   }
   constexpr size_t key = 4 + sizeof(HidEventHeader) + sizeof(HidKeyboardEventData);
+  if (n.car_controls) {
+    return free > (g_car_controls_held.size() + 16) * key;
+  }
   if (n.keyboard >= 0) {
     // One new down, all ups, power off/on during handoff, and wrap padding.
     return free > (g_keyboards[n.keyboard].held.size() + 5) * key;
@@ -4656,10 +4715,32 @@ void deliver_report(const hostlink::Input& in) {
   mouse_report(g_mice[in.slot], in.a, in.motion[0], in.motion[1], in.motion[2], in.motion[3], in.time_ns);
 }
 
+void deliver_car_touch(const carplay::TouchFrame& frame) {
+  auto& service = *hid_service(g_car_touch.node);
+  const uint8_t mask = frame.valid_mask ? frame.valid_mask : 0x03u;
+  for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
+    if (frame.serial && !(mask & (1u << i))) continue;
+    auto& f = g_car_fingers[i];
+    bool down = (mask & (1u << i)) && frame.finger[i].down;
+    float x = down ? frame.finger[i].x : f.x;
+    float y = down ? frame.finger[i].y : f.y;
+    if (down == f.down && (!down || (f.x == x && f.y == y))) continue;
+    touch_from_host(service, i, down ? (f.down ? 1 : 0) : 2, x, y, frame.time_ns);
+  }
+}
+
 // IODataQueue advances head in user space, without a kernel call. Retry only
 // while a mapped reader is behind, including a final up with no later input.
 bool drain_reports(HidService& d) {
-  auto& pending = input_slot(g_nodes[d.node]).pending;
+  const Node& n = g_nodes[d.node];
+  if (n.car_touch) {
+    while (!g_car_touch_pending.empty() && report_fits(d)) {
+      deliver_car_touch(g_car_touch_pending.front());
+      g_car_touch_pending.pop_front();
+    }
+    return !g_car_touch_pending.empty() && d.queue && d.notify_port;
+  }
+  auto& pending = input_slot(n).pending;
   while (!pending.empty() && report_fits(d)) {
     deliver_report(pending.front());
     pending.pop_front();
@@ -4734,6 +4815,22 @@ void submit_report(InputSlot& slot, const hostlink::Input& in) {
   if (d.queue && d.notify_port) schedule_drain();
 }
 
+void submit_car_touch(int source, const carplay::TouchFrame& frame) {
+  if (g_car_touch.source != source) return;
+  HidService& d = *hid_service(g_car_touch.node);
+  if (!g_car_touch_pending.empty()) drain_reports(d);
+  if (g_car_touch_pending.empty() && report_fits(d)) return deliver_car_touch(frame);
+  constexpr size_t burst = 256;
+  if (g_car_touch_pending.size() < burst || frame.serial) {
+    if (g_car_touch_pending.size() >= 2 * burst) g_car_touch_pending.pop_front();
+    g_car_touch_pending.push_back(frame);
+  } else {
+    // Full parallel snapshot: retain the ordered burst prefix and keep the latest snapshot.
+    g_car_touch_pending.back() = frame;
+  }
+  if (d.queue && d.notify_port) schedule_drain();
+}
+
 // Either the mapping or the notification port can arrive first. A reopened
 // reader starts at the last delivered state, then receives every pending edge.
 void open_input(HidService& d) {
@@ -4741,12 +4838,19 @@ void open_input(HidService& d) {
   if (!n.hotplug() || !d.queue || !d.notify_port || !published(n)) return;
   if (n.car_touch) {
     // Restore held contacts when the same display's event reader reopens.
-    bool held[] = {g_car_fingers[0].down, g_car_fingers[1].down};
-    g_car_fingers[0].down = g_car_fingers[1].down = false;
-    for (unsigned i = 0; i < 2; ++i) {
+    bool held[carplay::kMaxTouchSlots]{};
+    for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
+      held[i] = g_car_fingers[i].down;
+      g_car_fingers[i].down = false;
+    }
+    for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
       auto& f = g_car_fingers[i];
       if (held[i]) touch_from_host(d, i, 0, f.x, f.y, 0);
     }
+  } else if (n.car_controls) {
+    // Restore any still-held CarPlay control keys when the event reader reopens.
+    for (uint32_t key : g_car_controls_held)
+      enqueue_key(d, key >> 16, key & 0xffffu, true, mach_time_of(d.input_time, 0));
   } else if (n.mouse >= 0) {
     auto& m = g_mice[n.mouse];
     if (m.buttons) pointer_event(d, 0, m.buttons, 0, 0, mach_time_of(d.input_time, 0));
@@ -4780,10 +4884,16 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
   if (!same || owner_changed) {
     m.pending.clear();
     if (node.car_touch) {
-      for (unsigned i = 0; i < 2; ++i) {
+      g_car_touch_pending.clear();
+      for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
         auto& f = g_car_fingers[i];
         if (f.down) touch_from_host(*hid_service(m.node), i, 3, f.x, f.y, 0);
       }
+    } else if (node.car_controls) {
+      HidService& d = *hid_service(m.node);
+      for (uint32_t key : g_car_controls_held)
+        enqueue_key(d, key >> 16, key & 0xffffu, false, mach_time_of(d.input_time, 0));
+      g_car_controls_held.clear();
     } else if (node.keyboard >= 0) {
       if (had && (!same || m.source >= 0)) release_keyboard(node.keyboard);
       hostlink::keyboard_leds(node.keyboard, present ? source : -1, g_keyboards[node.keyboard].leds);
@@ -4837,8 +4947,10 @@ void hotplug_device(InputSlot& m, int source, const hostlink::DeviceInfo* next, 
   if (present && !same) service_changed(m.node, true);
   if (!same || owner_changed)
     ILOG(kMissing, "%s %d %s (VID %04x PID %04x)",
-         node.car_touch ? "external touch" : node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
-         node.car_touch ? 0 : node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
+         node.car_touch ? "external touch" : node.car_controls ? "car controls" :
+         node.keyboard >= 0 ? "keyboard" : node.gamepad >= 0 ? "gamepad" : "mouse",
+         (node.car_touch || node.car_controls) ? 0 :
+         node.keyboard >= 0 ? node.keyboard : node.gamepad >= 0 ? node.gamepad : node.mouse,
          !present ? "detached" : same ? "synced" : "attached",
          present ? next->vendor : 0, present ? next->product : 0);
 }
@@ -4918,6 +5030,16 @@ void pointer_from_host(HidService& d, double dx, double dy, uint64_t time_ns, bo
 // User devices and the event system live in different guest processes. Deliver reports
 // in order to the process that owns the consumer service's IODataQueue and Mach port.
 struct ButtonReport { uint64_t timestamp; bool down; };
+struct CarControlReport {
+  uint64_t timestamp;
+  uint16_t page;
+  uint16_t usage;
+  bool down;
+  bool is_scroll;
+  int16_t scroll_x;
+  int16_t scroll_y;
+  int16_t scroll_z;
+};
 struct ButtonReports {
   shm::Lock lock;
   std::atomic<uint32_t> changed;
@@ -4926,6 +5048,12 @@ struct ButtonReports {
   ButtonReport pending[32];
   hostlink::DeviceInfo display;
   carplay::TouchQueue touches;
+  uint32_t car_head, car_count;
+  CarControlReport car_pending[64];
+  hostlink::DeviceInfo controls_display;
+  int controls_source, controls_last_source;
+  uint32_t controls_refs;
+  int32_t controls_pid;
 };
 ButtonReports* g_buttons;
 pid_t g_button_reader;
@@ -5305,20 +5433,34 @@ int32_t submit_button(ButtonReport report) {
   return 0;
 }
 
+int32_t submit_car_control(CarControlReport report) {
+  shm::Hold hold(g_buttons->lock);
+  const size_t capacity = std::size(g_buttons->car_pending);
+  if (g_buttons->car_count == capacity) return kIOReturnNoSpace;
+  g_buttons->car_pending[(g_buttons->car_head + g_buttons->car_count) % capacity] = report;
+  ++g_buttons->car_count;
+  shm::wake_all(&g_buttons->changed);
+  return 0;
+}
+
 void* deliver_buttons(void*) {
   // Other clients of the consumer service must not steal display reports
   // from backboardd's IOHIDEventService.
   const char* base = strrchr(g_exe_path, '/');
-  const bool display_owner = g_car_touch.node >= 0 && !strcmp(base ? base + 1 : g_exe_path, "backboardd");
+  const bool display_owner =
+      (g_car_touch.node >= 0 || g_car_controls.node >= 0) && !strcmp(base ? base + 1 : g_exe_path, "backboardd");
   // Unknown on startup: the shared registry can outlive a reader, even
   // if the producer has already gone away before the replacement starts.
   int source = -1;
+  int controls_source = -1;
   for (;;) {
     ButtonReport report{};
+    CarControlReport car_report{};
     hostlink::DeviceInfo display{};
+    hostlink::DeviceInfo controls_display{};
     carplay::TouchFrame frame{};
     const uint32_t seen = g_buttons->changed.load();
-    enum { Idle, Button, Display, Touch } action = Idle;
+    enum { Idle, Button, Display, ControlsDisplay, CarControl, Touch } action = Idle;
     {
       shm::Hold hold(g_buttons->lock);
       if (g_buttons->count) {
@@ -5330,6 +5472,15 @@ void* deliver_buttons(void*) {
         source = g_buttons->touches.source;
         display = g_buttons->display;
         action = Display;
+      } else if (display_owner && g_car_controls.node >= 0 && controls_source != g_buttons->controls_source) {
+        controls_source = g_buttons->controls_source;
+        controls_display = g_buttons->controls_display;
+        action = ControlsDisplay;
+      } else if (display_owner && g_buttons->car_count) {
+        car_report = g_buttons->car_pending[g_buttons->car_head];
+        g_buttons->car_head = (g_buttons->car_head + 1) % std::size(g_buttons->car_pending);
+        --g_buttons->car_count;
+        action = CarControl;
       } else if (display_owner && source && g_buttons->touches.pop(frame)) {
         action = Touch;
       }
@@ -5342,21 +5493,53 @@ void* deliver_buttons(void*) {
     if (action == Display) {
       if (!source || g_car_touch.source >= 0) hotplug_device(g_car_touch, g_car_touch.source, nullptr);
       if (source) hotplug_device(g_car_touch, source, &display);
-    } else if (action == Touch) {
-      hostlink::Input touch{};
-      touch.kind = hostlink::Input::kTouch;
-      touch.source = source;
-      touch.time_ns = frame.time_ns;
-      for (unsigned i = 0; i < 2; ++i) {
-        touch.a |= unsigned(frame.finger[i].down) << i;
-        touch.motion[2 * i] = frame.finger[i].x;
-        touch.motion[2 * i + 1] = frame.finger[i].y;
+    } else if (action == ControlsDisplay) {
+      if (!controls_source || g_car_controls.source >= 0)
+        hotplug_device(g_car_controls, g_car_controls.source, nullptr);
+      if (controls_source) hotplug_device(g_car_controls, controls_source, &controls_display);
+    } else if (action == CarControl) {
+      HidService* d = (g_car_controls.node >= 0 && g_car_controls.source >= 0)
+                          ? hid_service(g_car_controls.node)
+                          : nullptr;
+      if (d) {
+        // Keep CarPlay knob/button timestamps valid and monotonic relative to backboardd's
+        // mach_absolute_time() so out-of-range or slightly backward airplayd timestamps are
+        // never silently discarded by the HID event pipeline.
+        const uint64_t now_mach = commpage::absolute_time();
+        const uint64_t max_skew = commpage::kFrequency * 5ull;
+        uint64_t ts = car_report.timestamp;
+        if (!ts || ts > now_mach + max_skew || (now_mach > max_skew && ts < now_mach - max_skew)) {
+          ts = mach_time_of(d->input_time, 0);
+        } else {
+          if (ts > now_mach) ts = now_mach;
+          if (ts < d->input_time) ts = d->input_time;
+          d->input_time = ts;
+        }
+        if (car_report.is_scroll) {
+          scroll_event(*d, static_cast<float>(car_report.scroll_x), static_cast<float>(car_report.scroll_y),
+                       ts, static_cast<float>(car_report.scroll_z));
+        } else {
+          uint32_t packed = (static_cast<uint32_t>(car_report.page) << 16) | car_report.usage;
+          auto it = std::find(g_car_controls_held.begin(), g_car_controls_held.end(), packed);
+          if (car_report.down && it == g_car_controls_held.end()) g_car_controls_held.push_back(packed);
+          else if (!car_report.down && it != g_car_controls_held.end()) g_car_controls_held.erase(it);
+          enqueue_key(*d, car_report.page, car_report.usage, car_report.down, ts);
+        }
       }
-      submit_report(g_car_touch, touch);
+    } else if (action == Touch) {
+      submit_car_touch(source, frame);
     } else if (auto* d = hid_service_for(kUsagePageConsumer, kUsageConsumerControl)) {
       enqueue_key(*d, kUsagePageConsumer, 0x40, report.down, report.timestamp);
     }
   }
+}
+
+bool prop_bool_value(const Value& props, const char* key, bool* out) {
+  const Value* v = props.get(key);
+  if (!v) return false;
+  if (v->t == Value::kBool) { *out = v->b; return true; }
+  if (v->t == Value::kNumber) { *out = v->num != 0; return true; }
+  return false;
 }
 
 // The producer is airplayd. Its queue and notification port must belong to
@@ -5365,16 +5548,17 @@ void* deliver_buttons(void*) {
 int32_t create_car_touch(Connection& cn, const Value& props, const Value& descriptor) {
   auto* uuid = props.get("displayUUID");
   auto* transport = props.get("Transport");
-  auto* car = props.get("isCarPlayDevice");
+  bool is_car = false;
   if (g_car_touch.node < 0 || !transport || transport->t != Value::kString ||
-      !car || car->t != Value::kBool || !uuid || uuid->t != Value::kString ||
-      !carplay::accepts_display(g_exe_path, transport->s, car->b, uuid->s) ||
+      !prop_bool_value(props, "isCarPlayDevice", &is_car) || !uuid || uuid->t != Value::kString ||
+      !carplay::accepts_display(g_exe_path, transport->s, is_car, uuid->s) ||
       !carplay::parse_descriptor(descriptor.s, &cn.car_layout)) return kIOReturnUnsupported;
   hostlink::DeviceInfo display{};
   display.flags = 1;
   // Propagate the advertised approval state. Absence and false are distinct.
-  if (const auto* approved = props.get("isApprovedCarPlayDevice"); approved && approved->t == Value::kBool)
-    display.flags |= kCarHasApproval | (approved->b ? kCarApproved : 0);
+  bool approved = false;
+  if (prop_bool_value(props, "isApprovedCarPlayDevice", &approved))
+    display.flags |= kCarHasApproval | (approved ? kCarApproved : 0);
   memcpy(display.uuid, uuid->s.c_str(), uuid->s.size() + 1);
   if (auto* p = props.get("Product"); p && p->t == Value::kString)
     snprintf(display.name, sizeof display.name, "%s", p->s.c_str());
@@ -5383,12 +5567,83 @@ int32_t create_car_touch(Connection& cn, const Value& props, const Value& descri
   shm::Hold hold(g_buttons->lock);
   cn.car_source = g_buttons->touches.attach(proc::self_pid());
   g_buttons->display = display;
+  // If CarPlayControls was registered before the touchscreen without a displayUUID,
+  // propagate the display UUID now so backboardd routes knob/buttons to CarPlay.
+  if (g_buttons->controls_source && !g_buttons->controls_display.uuid[0]) {
+    memcpy(g_buttons->controls_display.uuid, display.uuid, sizeof g_buttons->controls_display.uuid);
+    g_buttons->controls_last_source =
+        g_buttons->controls_last_source == INT32_MAX ? 1 : g_buttons->controls_last_source + 1;
+    g_buttons->controls_source = g_buttons->controls_last_source;
+  }
   shm::wake_all(&g_buttons->changed);
+  return 0;
+}
+
+int32_t create_car_buttons(Connection& cn, const Value& props, const Value& descriptor) {
+  auto* transport = props.get("Transport");
+  bool is_car = false;
+  if (g_car_controls.node < 0 || !transport || transport->t != Value::kString ||
+      !prop_bool_value(props, "isCarPlayDevice", &is_car) ||
+      !carplay::accepts_button_device(g_exe_path, transport->s, is_car) ||
+      !carplay::parse_button_descriptor(descriptor.s, &cn.car_button_layout))
+    return kIOReturnUnsupported;
+  hostlink::DeviceInfo ctrl{};
+  ctrl.flags = 1;
+  bool approved = false;
+  if (prop_bool_value(props, "isApprovedCarPlayDevice", &approved))
+    ctrl.flags |= kCarHasApproval | (approved ? kCarApproved : 0);
+  if (auto* u = props.get("displayUUID"); u && u->t == Value::kString && u->s.size() < sizeof ctrl.uuid)
+    memcpy(ctrl.uuid, u->s.c_str(), u->s.size() + 1);
+  if (auto* p = props.get("Product"); p && p->t == Value::kString)
+    snprintf(ctrl.name, sizeof ctrl.name, "%s", p->s.c_str());
+  if (auto* v = props.get("VendorID"); v && v->t == Value::kNumber) ctrl.vendor = v->num;
+  if (auto* v = props.get("ProductID"); v && v->t == Value::kNumber) ctrl.product = v->num;
+  cn.car_button_state = {};
+  cn.car_buttons = true;
+  {
+    shm::Hold hold(g_buttons->lock);
+    const int32_t self = proc::self_pid();
+    if (g_buttons->controls_pid != self) {
+      g_buttons->controls_refs = 0;
+      g_buttons->controls_pid = self;
+    }
+    if (!ctrl.uuid[0] && g_buttons->display.uuid[0]) {
+      memcpy(ctrl.uuid, g_buttons->display.uuid, sizeof ctrl.uuid);
+    }
+    ++g_buttons->controls_refs;
+    if (g_buttons->controls_refs == 1 || !g_buttons->controls_source ||
+        (!g_buttons->controls_display.uuid[0] && ctrl.uuid[0])) {
+      g_buttons->controls_display = ctrl;
+      g_buttons->controls_last_source =
+          g_buttons->controls_last_source == INT32_MAX ? 1 : g_buttons->controls_last_source + 1;
+      g_buttons->controls_source = g_buttons->controls_last_source;
+      shm::wake_all(&g_buttons->changed);
+    }
+  }
   return 0;
 }
 
 void close_user_device(Connection& cn) {
   cn.home_button = false;
+  if (cn.car_buttons) {
+    carplay::KeyEdge edges[32]{};
+    size_t count = 0;
+    carplay::release_all_buttons(cn.car_button_layout, cn.car_button_state, edges, count);
+    for (size_t i = 0; i < count; ++i)
+      submit_car_control({0, edges[i].page, edges[i].usage, edges[i].down, false, 0, 0, 0});
+    cn.car_buttons = false;
+    cn.car_button_layout = {};
+    cn.car_button_state = {};
+    shm::Hold hold(g_buttons->lock);
+    if (g_buttons->controls_pid == proc::self_pid() && g_buttons->controls_refs > 0) {
+      if (--g_buttons->controls_refs == 0) {
+        g_buttons->controls_source = 0;
+        g_buttons->controls_pid = 0;
+        g_buttons->controls_display = {};
+        shm::wake_all(&g_buttons->changed);
+      }
+    }
+  }
   if (!cn.car_source) return;
   shm::Hold hold(g_buttons->lock);
   g_buttons->touches.detach(cn.car_source, [] { shm::wake_all(&g_buttons->changed); });
@@ -5398,7 +5653,7 @@ void close_user_device(Connection& cn) {
 int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint64_t>& scalars,
                       const std::string& input) {
   switch (selector) {
-    case 0: {  // Create: one-bit Menu consumer control, or an AirPlay digitizer.
+    case 0: {  // Create: one-bit Menu consumer control, AirPlay digitizer, or CarPlay buttons/dial.
       constexpr uint8_t descriptor[] = {
         0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x09, 0x40, 0x15, 0x00, 0x25, 0x01, 0x75,
         0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01, 0xc0,
@@ -5407,12 +5662,21 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
       if (!parse_matching(input, &props)) return kIOReturnBadArgument;
       const Value* d = props.get("ReportDescriptor");
       if (!d || d->t != Value::kData) return kIOReturnUnsupported;
-      if (cn.car_source) return kIOReturnExclusiveAccess;
+      if (cn.car_source || cn.car_buttons) return kIOReturnExclusiveAccess;
       if (d->s.size() != sizeof descriptor || memcmp(d->s.data(), descriptor, sizeof descriptor)) {
-        // airplayd creates the active user device with one options word.
+        // airplayd creates the active user device with one options word (or zero).
         // Reports can follow immediately, without a separate RegisterService.
-        if (cn.home_button || scalars.size() != 1) return kIOReturnUnsupported;
-        return create_car_touch(cn, props, *d);
+        if (cn.home_button || scalars.size() > 1) return kIOReturnUnsupported;
+        int32_t touch_ret = create_car_touch(cn, props, *d);
+        int32_t final_ret = touch_ret != kIOReturnUnsupported ? touch_ret : create_car_buttons(cn, props, *d);
+        if (!strcmp(g_exe_path, "/usr/libexec/airplayd")) {
+          const char* kind = (touch_ret == 0) ? "touch" : (final_ret == 0 ? "controls" : "unsupported");
+          ILOG(kMissing, "carplay hid create: kind=%s ret=%#x len=%zu slots=%u fields=%u",
+               kind, final_ret, d->s.size(),
+               touch_ret == 0 ? cn.car_layout.slot_count : 0u,
+               (touch_ret != 0 && final_ret == 0) ? cn.car_button_layout.field_count : 0u);
+        }
+        return final_ret;
       }
       cn.home_button = true;
       return 0;
@@ -5421,19 +5685,46 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
     case 2:  // HandleReport
       if (cn.car_source) {
         carplay::TouchFrame frame{};
-        if (scalars.size() != 1 || !carplay::decode_report(cn.car_layout, input, frame.finger))
+        uint8_t valid_mask = 0;
+        bool serial_mode = false;
+        if (scalars.size() != 1 ||
+            !carplay::decode_report_contacts(cn.car_layout, input, frame.finger, valid_mask, serial_mode))
           return kIOReturnBadArgument;
         frame.time_ns = now_ns();
+        frame.valid_mask = valid_mask;
+        frame.serial = serial_mode ? 1 : 0;
         shm::Hold hold(g_buttons->lock);
         if (!g_buttons->touches.push(cn.car_source, frame)) return kIOReturnNoDevice;
         shm::wake_all(&g_buttons->changed);
+        return 0;
+      }
+      if (cn.car_buttons) {
+        carplay::KeyEdge edges[32]{};
+        size_t count = 0;
+        carplay::ScrollDelta scroll{};
+        if (scalars.size() != 1 ||
+            !carplay::decode_button_report_ex(cn.car_button_layout, cn.car_button_state, input,
+                                              edges, count, &scroll))
+          return kIOReturnBadArgument;
+        if (scroll.x || scroll.y || scroll.z) {
+          int32_t r = submit_car_control({scalars[0], 0, 0, false, true,
+                                          static_cast<int16_t>(scroll.x),
+                                          static_cast<int16_t>(scroll.y),
+                                          static_cast<int16_t>(scroll.z)});
+          if (r != 0) return r;
+        }
+        for (size_t i = 0; i < count; ++i) {
+          int32_t r = submit_car_control({scalars[0], edges[i].page, edges[i].usage, edges[i].down,
+                                          false, 0, 0, 0});
+          if (r != 0) return r;
+        }
         return 0;
       }
       if (!cn.home_button) return kIOReturnNoDevice;
       if (input.size() != 1 || scalars.size() != 1) return kIOReturnBadArgument;
       return submit_button({scalars[0], (input[0] & 1) != 0});
     case 4: {  // RegisterService
-      if (cn.home_button) return 0;
+      if (cn.home_button || cn.car_buttons) return 0;
       shm::Hold hold(g_buttons->lock);
       return cn.car_source && cn.car_source == g_buttons->touches.source ? 0 : kIOReturnNoDevice;
     }
@@ -5524,6 +5815,14 @@ void release_process(int32_t pid) {
   if (!g_buttons || pid <= 0) return;
   shm::Hold hold(g_buttons->lock);
   g_buttons->touches.release_process(pid, [] { shm::wake_all(&g_buttons->changed); });
+  if (g_buttons->controls_pid == pid) {
+    g_buttons->controls_source = 0;
+    g_buttons->controls_refs = 0;
+    g_buttons->controls_pid = 0;
+    g_buttons->controls_display = {};
+    g_buttons->car_head = g_buttons->car_count = 0;
+    shm::wake_all(&g_buttons->changed);
+  }
 }
 
 void init_input() {
