@@ -114,9 +114,16 @@ CarPlayLink active;
 int binds;
 BindResult bind_result;
 bool allow_watch = true;
-CarPlayLink carplay_link() { return active; }
+void (*on_carplay_link_hook)() = nullptr;
+void (*on_bind_hook)() = nullptr;
+CarPlayLink carplay_link() {
+  CarPlayLink snap = active;
+  if (on_carplay_link_hook) on_carplay_link_hook();
+  return snap;
+}
 BindResult bind_carplay_socket(int, const CarPlayLink& link) {
   ++binds;
+  if (on_bind_hook) on_bind_hook();
   return active == link ? bind_result : BindResult::kNotSent;
 }
 bool watch_carplay_socket(int, const CarPlayLink& link, int) { return allow_watch && active == link; }
@@ -378,6 +385,20 @@ static void carplay_callbacks() {
   darwin_in(kAddr, htons(5353), ip);
   auto reply = call(B_sendto, {uint64_t(mdns), G(kData), 1, 0, G(kAddr), 16});
   check("mDNS requires the matching interface", reply.err == darwin::err(ENETUNREACH) && wifi::binds == 3);
+  // If the session disappears or rotates while interface lookup fails (display <= 1),
+  // fallback must still reject with ENETUNREACH instead of re-querying wifi::carplay_link().
+  darwin_in(kAddr, htons(5353), htonl(0xe00000fb));
+  wifi::active = {ip, htonl(0xff000000), ip, 8, 3};
+  wifi::on_carplay_link_hook = [] { wifi::active = {}; };
+  check("mDNS with missing interface rejects vanished session with ENETUNREACH",
+        call(B_sendto, {uint64_t(mdns), G(kData), 1, 0, G(kAddr), 16}).err == unreachable);
+  wifi::active = {ip, htonl(0xff000000), ip, 8, 3};
+  wifi::on_carplay_link_hook = [] { ++wifi::active.epoch; };
+  check("mDNS with missing interface rejects rotated session with ENETUNREACH",
+        call(B_sendto, {uint64_t(mdns), G(kData), 1, 0, G(kAddr), 16}).err == unreachable);
+  wifi::on_carplay_link_hook = nullptr;
+  wifi::active = {ip, htonl(0xff000000), ip, 8, 3};
+  darwin_in(kAddr, htons(5353), ip);
   // The same mDNSResponder socket also sends on lo0. Model a different
   // display address with no backing interface, keeping all traffic local.
   wifi::active.local = htonl(0x7f000002);
@@ -530,20 +551,79 @@ static void carplay_callbacks() {
       trap::necp_reset(trap::NecpReset::Exec);
       check("guest Exec explicitly closes cached mDNS auxiliary fd",
             aux_fd >= 0 && fcntl(aux_fd, F_GETFD) < 0 && errno == EBADF);
-      // Verify NecpReset::Spawn -> NecpReset::Exec also force-closes an inherited auxiliary fd.
+      // Verify responder-socket fallback preserves the selected CarPlayLink and rejects
+      // a missing or rotated session with ENETUNREACH instead of falling back onto default route.
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 6};
+      wifi::bind_result = wifi::BindResult::kConfirmed;
+      wifi::on_bind_hook = [] { wifi::active = {}; };
+      auto gone_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      wifi::on_bind_hook = nullptr;
+      check("mDNS fallback rejects vanished CarPlay session with ENETUNREACH",
+            gone_during_fallback.err == unreachable);
+
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 7};
+      wifi::on_bind_hook = [] { ++wifi::active.epoch; };
+      auto rotated_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      wifi::on_bind_hook = nullptr;
+      check("mDNS fallback rejects rotated CarPlay session with ENETUNREACH",
+            rotated_during_fallback.err == unreachable);
+
+      // Verify NecpReset::Spawn immediately closes an inherited auxiliary fd BEFORE Exec,
+      // including when another parent thread holds an in-flight shared_ptr reference across fork.
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 8};
       auto base_spawn = snapshot_fds();
       (void)call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
       int spawn_aux = find_new_fd(base_spawn);
       check("mDNS auxiliary sender recreated before Spawn test", spawn_aux >= 0);
-      pid_t child = fork();
-      if (child == 0) {
-        trap::necp_reset(trap::NecpReset::Spawn);
-        trap::necp_reset(trap::NecpReset::Exec);
-        _exit((spawn_aux >= 0 && fcntl(spawn_aux, F_GETFD) < 0 && errno == EBADF) ? 0 : 1);
+
+      static int ready_pipe[2] = {-1, -1};
+      static int go_pipe[2] = {-1, -1};
+      static std::atomic<int> hook_calls{0};
+      static thread_local bool is_sender_thread = false;
+      bool pipes_ok = (pipe(ready_pipe) == 0 && pipe(go_pipe) == 0);
+      check("Spawn in-flight reference pipes created", pipes_ok);
+      if (pipes_ok && spawn_aux >= 0) {
+        hook_calls.store(0, std::memory_order_release);
+        wifi::on_carplay_link_hook = [] {
+          if (!is_sender_thread) return;
+          if (hook_calls.fetch_add(1, std::memory_order_acq_rel) == 1) {
+            // Second carplay_link() call in try_send_carplay_mdns runs while the sender
+            // thread holds a local shared_ptr<OwnedCarPlayMdnsFd> and no mutexes.
+            char sig = 'R';
+            (void)write(ready_pipe[1], &sig, 1);
+            char go = 0;
+            (void)read(go_pipe[0], &go, 1);
+          }
+        };
+        std::thread sender([&] {
+          is_sender_thread = true;
+          (void)call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+          is_sender_thread = false;
+        });
+        char sig = 0;
+        bool paused = readable(ready_pipe[0], 3000) && read(ready_pipe[0], &sig, 1) == 1 && sig == 'R';
+        check("sender paused with live shared_ptr across fork", paused);
+        trap::necp_before_fork();
+        pid_t child = fork();
+        trap::necp_after_fork();
+        if (child == 0) {
+          bool open_before = fcntl(spawn_aux, F_GETFD) >= 0;
+          trap::necp_reset(trap::NecpReset::Spawn);
+          bool closed_after_spawn = fcntl(spawn_aux, F_GETFD) < 0 && errno == EBADF;
+          _exit((open_before && closed_after_spawn) ? 0 : 1);
+        }
+        int status = 0;
+        check("NecpReset::Spawn immediately closes inherited mDNS auxiliary fd before Exec",
+              child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        char go = 'G';
+        (void)write(go_pipe[1], &go, 1);
+        sender.join();
+        wifi::on_carplay_link_hook = nullptr;
+        close(ready_pipe[0]);
+        close(ready_pipe[1]);
+        close(go_pipe[0]);
+        close(go_pipe[1]);
       }
-      int status = 0;
-      check("Spawn->Exec force-closes inherited mDNS auxiliary fd",
-            child > 0 && waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
       trap::necp_reset(trap::NecpReset::Exec);
     }
     if (blocker >= 0) close(blocker);

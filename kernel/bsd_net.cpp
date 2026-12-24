@@ -2467,8 +2467,31 @@ bool scope_carplay(int fd, SocketMeta& meta, const wifi::CarPlayLink& link) {
 
 // Source selection for mDNS belongs to the datagram. The responder may use
 // this same socket for another interface immediately after a session ends.
+int carplay_host_ifindex(uint32_t local_ip) {
+  if (!local_ip) return 0;
+  int best = 0;
+  ifaddrs* list = nullptr;
+  if (getifaddrs(&list) == 0 && list) {
+    for (ifaddrs* it = list; it; it = it->ifa_next) {
+      if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
+          (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
+        continue;
+      if (it->ifa_addr->sa_family == AF_INET &&
+          reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == local_ip) {
+        uint32_t idx = if_nametoindex(it->ifa_name);
+        if (idx > 1) {
+          best = static_cast<int>(idx);
+          break;
+        }
+      }
+    }
+    freeifaddrs(list);
+  }
+  return best;
+}
+
 int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
-  const int display = static_cast<int>(default_host_ifindex());
+  const int display = carplay_host_ifindex(link.local);
   in_pktinfo info{};
   cmsghdr* selected = nullptr;
   msghdr msg{};
@@ -2548,39 +2571,64 @@ void reset_carplay_mdns(bool force_close = false) {
   if (force_close && old) old->close_now();
 }
 
-bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& control,
-                           iovec* iov, size_t iovcnt, int sflags, ssize_t* out_ret) {
-  if (strcmp(g_exe_path, "/usr/sbin/mDNSResponder") != 0) return false;
+enum class CarPlayMdnsOutcome {
+  kNotMdns,
+  kHandledSend,
+  kFallbackReady,
+};
+
+CarPlayMdnsOutcome try_send_carplay_mdns(const Address& dst, std::vector<uint8_t>& control,
+                                         iovec* iov, size_t iovcnt, int sflags,
+                                         ssize_t* out_ret, int* out_err) {
+  if (strcmp(g_exe_path, "/usr/sbin/mDNSResponder") != 0) return CarPlayMdnsOutcome::kNotMdns;
   const auto link = wifi::carplay_link();
   if (!link) {
     if (g_carplay_mdns_active.load(std::memory_order_acquire)) reset_carplay_mdns();
-    return false;
+    return CarPlayMdnsOutcome::kNotMdns;
   }
-  const int display = static_cast<int>(default_host_ifindex());
-  if (display <= 1) return false;
-  if (dst.storage.ss_family != AF_INET) return false;
+  if (dst.storage.ss_family != AF_INET) return CarPlayMdnsOutcome::kNotMdns;
 
   const auto& d4 = reinterpret_cast<const sockaddr_in&>(dst.storage);
   const bool is_mcast = (d4.sin_port == htons(5353) && d4.sin_addr.s_addr == htonl(0xe00000fb));
   const bool is_ucast = (d4.sin_addr.s_addr == link.peer);
-  if (!is_mcast && !is_ucast) return false;
+  if (!is_mcast && !is_ucast) return CarPlayMdnsOutcome::kNotMdns;
+
+  const int display = carplay_host_ifindex(link.local);
 
   // Respect explicit non-CarPlay interface/source selection (e.g. lo0).
   if (!control.empty()) {
     msghdr chk{};
-    chk.msg_control = const_cast<uint8_t*>(control.data());
+    chk.msg_control = control.data();
     chk.msg_controllen = control.size();
     for (auto* c = CMSG_FIRSTHDR(&chk); c; c = CMSG_NXTHDR(&chk, c)) {
-      if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
-          c->cmsg_len == CMSG_LEN(sizeof(in_pktinfo))) {
-        in_pktinfo info{};
-        memcpy(&info, CMSG_DATA(c), sizeof info);
-        if (info.ipi_ifindex && info.ipi_ifindex != display) return false;
-        if (!info.ipi_ifindex && info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)
-          return false;
+      if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != kLinuxIpPktInfo) continue;
+      if (c->cmsg_len != CMSG_LEN(sizeof(in_pktinfo))) {
+        *out_err = d::EINVAL_;
+        return CarPlayMdnsOutcome::kFallbackReady;
+      }
+      in_pktinfo info{};
+      memcpy(&info, CMSG_DATA(c), sizeof info);
+      if (info.ipi_ifindex && info.ipi_ifindex != display) {
+        *out_err = 0;
+        return CarPlayMdnsOutcome::kFallbackReady;
+      }
+      if (!info.ipi_ifindex && info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local) {
+        *out_err = 0;
+        return CarPlayMdnsOutcome::kFallbackReady;
       }
     }
   }
+
+  // Carry the originally selected CarPlayLink through responder-socket fallback
+  // via carplay_mdns() so a missing/rotated session always fails with ENETUNREACH
+  // instead of re-querying wifi::carplay_link() and leaking onto Android's
+  // default network or a replacement session.
+  auto fallback_responder = [&]() -> CarPlayMdnsOutcome {
+    *out_err = carplay_mdns(link, control);
+    return CarPlayMdnsOutcome::kFallbackReady;
+  };
+
+  if (display <= 1) return fallback_responder();
 
   // Rotate cached sender on epoch transition and pin the active socket via shared_ptr
   // so a concurrent disconnect or rotation cannot close or reuse the fd during sendmsg.
@@ -2598,29 +2646,16 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   }
   stale.reset();
 
-  // Distinguish a stale/changed session (must fail with ENETUNREACH and never
-  // fall back onto Android's default network or a replacement session) from a
-  // local auxiliary failure while the originally selected link is still current.
-  auto fail_or_fallback = [&]() -> bool {
-    const auto now = wifi::carplay_link();
-    if (!now || now.epoch != link.epoch) {
-      errno = ENETUNREACH;
-      *out_ret = -1;
-      return true;
-    }
-    return false;
-  };
-
   if (is_mcast) {
     if (!held) {
       int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-      if (s < 0) return fail_or_fallback();
+      if (s < 0) return fallback_responder();
       int one = 1;
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
       if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
         close(s);
-        return fail_or_fallback();
+        return fallback_responder();
       }
       sockaddr_in local{};
       local.sin_family = AF_INET;
@@ -2630,7 +2665,7 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       // back to an ephemeral port. Fall back to the responder's own socket instead.
       if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
         close(s);
-        return fail_or_fallback();
+        return fallback_responder();
       }
       ip_mreqn mr{};
       mr.imr_address.s_addr = link.local;
@@ -2645,15 +2680,14 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       mc.sin_addr.s_addr = htonl(0xe00000fb);
       if (connect(s, reinterpret_cast<sockaddr*>(&mc), sizeof mc) != 0) {
         close(s);
-        return fail_or_fallback();
+        return fallback_responder();
       }
       s = move_to_private_fd(s);
       auto created = std::make_shared<OwnedCarPlayMdnsFd>(s, link.epoch);
       std::shared_ptr<OwnedCarPlayMdnsFd> replaced;
       {
         std::lock_guard<std::mutex> lock(g_meta_lock);
-        const auto current = wifi::carplay_link();
-        if (current && current.epoch == link.epoch) {
+        if (wifi::carplay_link() == link) {
           if (!g_carplay_mdns || g_carplay_mdns->epoch != link.epoch) {
             replaced = std::move(g_carplay_mdns);
             g_carplay_mdns = created;
@@ -2666,19 +2700,16 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       }
       replaced.reset();
       if (!held) {
-        errno = ENETUNREACH;
-        *out_ret = -1;
-        return true;
+        *out_err = d::err(ENETUNREACH);
+        return CarPlayMdnsOutcome::kFallbackReady;
       }
     }
-    const auto active = wifi::carplay_link();
-    if (!active || active.epoch != link.epoch) {
-      errno = ENETUNREACH;
-      *out_ret = -1;
-      return true;
+    if (wifi::carplay_link() != link) {
+      *out_err = d::err(ENETUNREACH);
+      return CarPlayMdnsOutcome::kFallbackReady;
     }
     const int send_fd = held->fd.load(std::memory_order_acquire);
-    if (send_fd < 0) return fail_or_fallback();
+    if (send_fd < 0) return fallback_responder();
     msghdr aux_msg{};
     aux_msg.msg_iov = iov;
     aux_msg.msg_iovlen = iovcnt;
@@ -2688,18 +2719,18 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       r = sendmsg(send_fd, &aux_msg, sflags);
     }
     *out_ret = r;
-    return true;
+    return CarPlayMdnsOutcome::kHandledSend;
   }
 
   // Unicast QU mDNS reply to the negotiated CarPlay IPv4 peer over a short-lived bound socket.
   int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (s < 0) return fail_or_fallback();
+  if (s < 0) return fallback_responder();
   int one = 1;
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
   if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
     close(s);
-    return fail_or_fallback();
+    return fallback_responder();
   }
   sockaddr_in local{};
   local.sin_family = AF_INET;
@@ -2707,14 +2738,12 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   local.sin_port = htons(5353);
   if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
     close(s);
-    return fail_or_fallback();
+    return fallback_responder();
   }
-  const auto active = wifi::carplay_link();
-  if (!active || active.epoch != link.epoch) {
+  if (wifi::carplay_link() != link) {
     close(s);
-    errno = ENETUNREACH;
-    *out_ret = -1;
-    return true;
+    *out_err = d::err(ENETUNREACH);
+    return CarPlayMdnsOutcome::kFallbackReady;
   }
   sockaddr_storage target = dst.storage;
   msghdr umsg{};
@@ -2731,7 +2760,7 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   close(s);
   errno = saved_errno;
   *out_ret = r;
-  return true;
+  return CarPlayMdnsOutcome::kHandledSend;
 }
 
 bool is_carplay_media_daemon(const char* exe) {
@@ -2963,9 +2992,16 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     for (int32_t i = 0; i < h.count; ++i) size += iovs[i].iov_len;
     if (h.name && !lo_udp && !dgram) {
       ssize_t mdns_r = -1;
-      if (try_send_carplay_mdns(peer, control, iovs.data(), static_cast<size_t>(h.count), sflags, &mdns_r))
+      int mdns_e = 0;
+      auto mdns_out = try_send_carplay_mdns(peer, control, iovs.data(), static_cast<size_t>(h.count),
+                                            sflags, &mdns_r, &mdns_e);
+      if (mdns_out == CarPlayMdnsOutcome::kHandledSend)
         return send_result(fd, peer, true, false, mdns_r, size);
-      if (int e = route_carplay(fd, peer, &control)) return Sys::fail(e);
+      if (mdns_out == CarPlayMdnsOutcome::kFallbackReady) {
+        if (mdns_e) return Sys::fail(mdns_e);
+      } else if (int e = route_carplay(fd, peer, &control)) {
+        return Sys::fail(e);
+      }
     }
     msg.msg_control = control.empty() ? nullptr : control.data();
     msg.msg_controllen = control.size();
@@ -5686,11 +5722,17 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (!e && a[4] && !dgram) {
         iovec vec{reinterpret_cast<void*>(a[1]), a[2]};
         ssize_t mdns_r = -1;
-        if (try_send_carplay_mdns(addr, control, &vec, 1, sflags, &mdns_r)) {
+        int mdns_e = 0;
+        auto mdns_out = try_send_carplay_mdns(addr, control, &vec, 1, sflags, &mdns_r, &mdns_e);
+        if (mdns_out == CarPlayMdnsOutcome::kHandledSend) {
           *out = send_result(fd, addr, true, false, mdns_r, a[2]);
           return true;
         }
-        e = route_carplay(fd, addr, &control);
+        if (mdns_out == CarPlayMdnsOutcome::kFallbackReady) {
+          e = mdns_e;
+        } else {
+          e = route_carplay(fd, addr, &control);
+        }
       }
       auto send = [&] {
         if (!control.empty()) {
