@@ -325,7 +325,7 @@ int main() {
   assert(edges[0].page == 0x0c && edges[0].usage == 0x41 && !edges[0].down);
   release_all_buttons(rich_layout, rich_state, edges, edge_count);
   assert(edge_count == 4 && rich_state.pressed_mask == 0 && rich_state.axis_dir_mask == 0 &&
-         rich_state.array_count == 0);
+         !rich_state.has_array_pressed());
 
   // BMW-style signed 8-bit (-127..+127) X/Y joystick axes: ignore small analog zero-drift
   // (|v| < 15) while triggering cleanly on >= 15 and full deflection (+/-127).
@@ -353,6 +353,209 @@ int main() {
   assert(decode_button_report_ex(bmw_axes_layout, bmw_axes_state, std::string_view("\x02\xfe", 2),
                                  edges, edge_count, &scroll));
   assert(edge_count == 2 && !edges[0].down && !edges[1].down);
+
+  // Unsigned 0..255 joystick axes (Logical Min 0, Logical Max 0xFF encoded as 1-byte 0x25 0xFF).
+  static constexpr uint8_t unsigned_axes_ctrl[] = {
+      0x05, 0x01, 0x09, 0x08, 0xa1, 0x01,
+      0x09, 0x30, 0x09, 0x31, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x02, 0x81, 0x02,
+      0xc0,
+  };
+  ButtonLayout uaxes_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(unsigned_axes_ctrl), sizeof unsigned_axes_ctrl),
+      &uaxes_layout));
+  assert(uaxes_layout.field_count == 2 && uaxes_layout.fields[0].logical_min == 0 &&
+         uaxes_layout.fields[0].logical_max == 255);
+  ButtonState uaxes_state{};
+  // Center (128, 128) -> neutral.
+  assert(decode_button_report_ex(uaxes_layout, uaxes_state, std::string_view("\x80\x80", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  // Left (X=10) + Down (Y=240).
+  assert(decode_button_report_ex(uaxes_layout, uaxes_state, std::string_view("\x0a\xf0", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2);
+  assert(edges[0].page == 0x01 && edges[0].usage == 0x91 && edges[0].down);  // Down
+  assert(edges[1].page == 0x01 && edges[1].usage == 0x93 && edges[1].down);  // Left
+
+  // Non-identity Consumer Array mapping (explicit usage list with Logical Min 1..3)
+  // and two independent Consumer Array groups on separate Report IDs.
+  static constexpr uint8_t dual_array_ctrl[] = {
+      0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+      // Report ID 1: explicit usage list (1->Play/Pause 0xCD, 2->Next 0xB5, 3->Siri 0xCF)
+      0x85, 0x01,
+      0x15, 0x01, 0x25, 0x03,
+      0x09, 0xcd, 0x09, 0xb5, 0x09, 0xcf,
+      0x75, 0x08, 0x95, 0x01, 0x81, 0x00,
+      // Report ID 2: offset usage range (1..3 -> 0xB5..0xB7: Next, Prev, Stop)
+      0x85, 0x02,
+      0x15, 0x01, 0x25, 0x03,
+      0x19, 0xb5, 0x29, 0xb7,
+      0x75, 0x08, 0x95, 0x01, 0x81, 0x00,
+      0xc0,
+  };
+  ButtonLayout dual_arr_layout{};
+  assert(parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(dual_array_ctrl), sizeof dual_array_ctrl),
+      &dual_arr_layout));
+  assert(dual_arr_layout.array_group_count == 2);
+  ButtonState dual_arr_state{};
+  // Report ID 1 selector 3 -> Siri (0xCF), not raw usage 3!
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x01\x03", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0c && edges[0].usage == 0xcf && edges[0].down);
+  // Report ID 2 empty (selector 0 < lmin 1) must NOT release Siri held on Report ID 1!
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x02\x00", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  // Report ID 2 selector 2 -> Scan Previous Track (0xB6), Siri still held.
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x02\x02", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 1 && edges[0].page == 0x0c && edges[0].usage == 0xb6 && edges[0].down);
+  // Shared usage union: press Next (0xB5) on Report ID 2 (releases 0xB6), and also on Report ID 1 (releases 0xCF).
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x02\x01", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 2 && !edges[0].down && edges[0].usage == 0xb6 && edges[1].down && edges[1].usage == 0xb5);
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x01\x02", 2),
+                                 edges, edge_count, &scroll));
+  // 0xB5 is already held by group 2, so only 0xCF releases (no duplicate 0xB5 down).
+  assert(edge_count == 1 && !edges[0].down && edges[0].usage == 0xcf);
+  // Releasing Report ID 1 leaves 0xB5 held by Report ID 2.
+  assert(decode_button_report_ex(dual_arr_layout, dual_arr_state, std::string_view("\x01\x00", 2),
+                                 edges, edge_count, &scroll));
+  assert(edge_count == 0);
+  release_all_buttons(dual_arr_layout, dual_arr_state, edges, edge_count);
+  assert(edge_count == 1 && !edges[0].down && edges[0].usage == 0xb5 && !dual_arr_state.has_array_pressed());
+
+  // Reject a Consumer Array descriptor with no Usage list or Usage Minimum/Maximum mapping.
+  static constexpr uint8_t unmapped_array_ctrl[] = {
+      0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+      0x15, 0x00, 0x25, 0x10, 0x75, 0x08, 0x95, 0x01, 0x81, 0x00,
+      0xc0,
+  };
+  ButtonLayout bad_arr_layout{};
+  assert(!parse_button_descriptor(
+      std::string_view(reinterpret_cast<const char*>(unmapped_array_ctrl), sizeof unmapped_array_ctrl),
+      &bad_arr_layout));
+
+  // Serial / split-frame multi-touch with arbitrary Contact IDs (1 and 6 must not collide),
+  // Contact Count == 0 continuation packets, single-finger lift, and full-snapshot queue overflow.
+  static constexpr uint8_t serial_mt[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,  // Tip (bit 0)
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,                                      // Pad (bits 1..7)
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,  // Contact ID (byte 1)
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02,                                                  // X (bytes 2..3, 0..1000)
+      0x09, 0x31, 0x81, 0x02,                                                  // Y (bytes 4..5, 0..1000)
+      0xc0,
+      0x05, 0x0d, 0x09, 0x54, 0x15, 0x00, 0x25, 0x0a, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,  // Contact Count (byte 6)
+      0xc0,
+  };
+  TouchLayout serial_layout{};
+  assert(parse_descriptor(
+      std::string_view(reinterpret_cast<const char*>(serial_mt), sizeof serial_mt), &serial_layout));
+  assert(serial_layout.serial_contacts && serial_layout.report_bytes == 7 &&
+         serial_layout.width == 1000 && serial_layout.height == 1000);
+  TouchTracker tracker{};
+  auto make_serial = [](uint8_t tip, uint8_t cid, uint16_t x, uint16_t y, uint8_t cc) {
+    char buf[7] = {static_cast<char>(tip), static_cast<char>(cid),
+                   static_cast<char>(x & 0xff), static_cast<char>(x >> 8),
+                   static_cast<char>(y & 0xff), static_cast<char>(y >> 8),
+                   static_cast<char>(cc)};
+    return std::string(buf, sizeof buf);
+  };
+  Contact tracked[kMaxTouchSlots]{};
+  // Frame 1: cc=2 -> Contact ID 1 down, then continuation cc=0 -> Contact ID 6 down.
+  assert(tracker.decode(serial_layout, make_serial(1, 1, 200, 300, 2), tracked));
+  assert(tracked[0].down && !tracked[1].down && tracker.find_slot(1) == 0);
+  // Continuation packet has cc=0; must NOT lift Contact ID 1, and ID 6 must get slot 1 (not 6 % 5 == 1 collision with ID 1!).
+  assert(tracker.decode(serial_layout, make_serial(1, 6, 800, 700, 0), tracked));
+  assert(tracked[0].down && tracked[1].down);
+  assert(tracker.find_slot(1) == 0 && tracker.find_slot(6) == 1);
+  assert(tracked[0].x == 0.2f && tracked[1].x == 0.8f);
+  // Frame 2: lift Contact ID 1 in first packet, keep Contact ID 6 down in cc=0 continuation.
+  assert(tracker.decode(serial_layout, make_serial(0, 1, 200, 300, 2), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracker.find_slot(1) == -1);
+  assert(tracker.decode(serial_layout, make_serial(1, 6, 850, 700, 0), tracked));
+  assert(!tracked[0].down && tracked[1].down && tracked[1].x == 0.85f);
+  // New Contact ID 11 reuses freed slot 0 without colliding with active Contact ID 6 (slot 1).
+  assert(tracker.decode(serial_layout, make_serial(1, 11, 500, 500, 2), tracked));
+  assert(tracker.decode(serial_layout, make_serial(1, 6, 850, 700, 0), tracked));
+  assert(tracker.find_slot(11) == 0 && tracker.find_slot(6) == 1 && tracked[0].down && tracked[1].down);
+  // Verify full-snapshot overflow into TouchQueue preserves finger 11 lift while finger 6 moves.
+  TouchQueue mtq{};
+  int mt_src = mtq.attach(77);
+  for (unsigned i = 0; i < TouchQueue::capacity + 10; ++i) {
+    TouchFrame tf{};
+    assert(tracker.decode(serial_layout, make_serial(1, 11, 500, 500, 2), tf.finger));
+    assert(mtq.push(mt_src, tf));
+    assert(tracker.decode(serial_layout, make_serial(1, 6, static_cast<uint16_t>(600 + i), 700, 0), tf.finger));
+    assert(mtq.push(mt_src, tf));
+  }
+  // Lift ID 11 (slot 0) and keep ID 6 (slot 1) at 900.
+  {
+    TouchFrame tf{};
+    assert(tracker.decode(serial_layout, make_serial(0, 11, 500, 500, 2), tf.finger));
+    assert(mtq.push(mt_src, tf));
+    assert(tracker.decode(serial_layout, make_serial(1, 6, 900, 700, 0), tf.finger));
+    assert(mtq.push(mt_src, tf));
+  }
+  TouchFrame last_tf{};
+  while (mtq.pop(frame)) last_tf = frame;
+  assert(!last_tf.finger[0].down && last_tf.finger[1].down && last_tf.finger[1].x == 0.9f);
+  // Non-continuation cc=0 with tip=0 lifts remaining fingers.
+  assert(tracker.decode(serial_layout, make_serial(0, 0, 0, 0, 0), tracked));
+  for (size_t i = 0; i < kMaxTouchSlots; ++i) assert(!tracked[i].down);
+
+  // ControlQueue unit tests: atomic push_batch, overflow rejection, teardown scroll eviction,
+  // multi-connection refs, generation isolation, and crash-safe wake ordering.
+  ControlQueue cq{};
+  bool is_first = false;
+  int gen1 = cq.attach(100, &is_first);
+  assert(is_first && gen1 > 0 && cq.refs == 1);
+  int src1 = cq.publish();
+  assert(src1 > 0 && cq.is_owner(gen1));
+  // Fill 63 of 64 entries with scroll events, then verify 2-item batch is rejected atomically.
+  for (unsigned i = 0; i < ControlQueue::capacity - 1; ++i) {
+    ControlEvent sc{gen1, i, 0, 0, false, true, 0, 1, 0};
+    assert(cq.push_batch(gen1, &sc, 1));
+  }
+  ControlEvent two_keys[2] = {
+      {gen1, 100, 0x0c, 0xcf, true, false, 0, 0, 0},
+      {gen1, 100, 0x0c, 0x41, true, false, 0, 0, 0},
+  };
+  assert(!cq.push_batch(gen1, two_keys, 2));
+  assert(cq.count == ControlQueue::capacity - 1);  // neither item written
+  // Second connection in same process increments refs without resetting queue.
+  int gen1b = cq.attach(100, &is_first);
+  assert(!is_first && gen1b == gen1 && cq.refs == 2);
+  // Teardown of one sibling with drop_scroll_if_full evicts scrolls so key-ups fit.
+  ControlEvent key_ups[2] = {
+      {gen1, 0, 0x0c, 0xcf, false, false, 0, 0, 0},
+      {gen1, 0, 0x0c, 0x41, false, false, 0, 0, 0},
+  };
+  assert(cq.push_batch(gen1, key_ups, 2, /*drop_scroll_if_full=*/true));
+  assert(cq.count == 2);
+  int cwakes = 0;
+  bool was_last = true;
+  assert(cq.detach(gen1, [&] { ++cwakes; }, &was_last));
+  assert(!was_last && cwakes == 0 && cq.refs == 1 && cq.is_owner(gen1));
+  // Closing final connection clears events, wakes, then clears producer_pid.
+  int pid_during_wake = 0;
+  assert(cq.detach(gen1, [&] {
+    pid_during_wake = cq.producer_pid;
+    assert(cq.source == 0 && cq.owner_gen == 0 && cq.count == 0);
+    ++cwakes;
+  }, &was_last));
+  assert(was_last && pid_during_wake == 100 && cq.producer_pid == 0 && cwakes == 1);
+  assert(!cq.is_owner(gen1) && !cq.push_batch(gen1, key_ups, 1));
+  // New owner gets a distinct generation and cannot be detached by old gen1.
+  int gen2 = cq.attach(101, &is_first);
+  assert(is_first && gen2 != gen1 && cq.publish() > src1);
+  assert(!cq.detach(gen1, [&] { ++cwakes; }));
+  assert(cq.is_owner(gen2));
 
   puts("CarPlay touchscreen + buttons/dial: HID layout, reports and bounds passed");
 }

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <algorithm>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
@@ -68,11 +70,11 @@ inline bool accepts_button_device(std::string_view executable, std::string_view 
 
 // Protected by the shared user-device lock. Connection state is separate
 // from buffered input so neither an unplug nor the final lift can be lost.
+// Every frame holds the full absolute state of all tracked touch slots so
+// overwriting the tail on queue overflow always preserves final lifts.
 struct TouchFrame {
   Contact finger[kMaxTouchSlots];
   uint64_t time_ns;  // monotonic time of receipt, before a possible queue stall
-  uint8_t valid_mask = 0;  // 0 = full parallel snapshot; nonzero = bitmask of updated contacts
-  uint8_t serial = 0;      // nonzero = serial multi-touch (preserve unspecified contacts)
 };
 
 struct TouchQueue {
@@ -109,8 +111,9 @@ struct TouchQueue {
 
   bool push(int owner, const TouchFrame& frame) {
     if (!owner || owner != source) return false;
-    // Both contacts are absolute. If the reader stalls, retain the leading
-    // edges and replace the final snapshot with the most recent one.
+    // Every frame is a complete absolute snapshot of all five slots. If the
+    // reader stalls, retain the leading edges and replace the final snapshot
+    // with the most recent one so no final lift is ever lost.
     if (count < capacity) ++count;
     frames[(head + count - 1) % capacity] = frame;
     return true;
@@ -122,6 +125,118 @@ struct TouchQueue {
     head = (head + 1) % capacity;
     --count;
     return true;
+  }
+};
+
+// Shared cross-process queue for CarPlay steering-wheel, console, telephony,
+// D-Pad, and rotary control events. Mirrors TouchQueue's ownership and wake
+// ordering so an interrupted close can always be reaped safely.
+struct ControlEvent {
+  int owner_gen = 0;
+  uint64_t timestamp = 0;
+  uint16_t page = 0;
+  uint16_t usage = 0;
+  bool down = false;
+  bool is_scroll = false;
+  int16_t scroll_x = 0;
+  int16_t scroll_y = 0;
+  int16_t scroll_z = 0;
+};
+
+struct ControlQueue {
+  static constexpr unsigned capacity = 64;
+  ControlEvent events[capacity];
+  unsigned head, count;
+  int source, last_source;        // published service generation for backboardd
+  int owner_gen, last_owner_gen;  // attachment generation shared by producer_pid's connections
+  uint32_t refs;
+  int32_t producer_pid;  // guest PID, retained until the reader has been woken
+
+  int attach(int32_t pid, bool* first_for_owner = nullptr) {
+    if (producer_pid != pid || owner_gen == 0 || refs == 0) {
+      producer_pid = pid;
+      last_owner_gen = last_owner_gen == INT32_MAX ? 1 : last_owner_gen + 1;
+      owner_gen = last_owner_gen;
+      refs = 1;
+      head = count = 0;
+      if (first_for_owner) *first_for_owner = true;
+    } else {
+      ++refs;
+      if (first_for_owner) *first_for_owner = false;
+    }
+    return owner_gen;
+  }
+
+  int publish() {
+    last_source = last_source == INT32_MAX ? 1 : last_source + 1;
+    source = last_source;
+    return source;
+  }
+
+  bool is_owner(int gen) const { return gen != 0 && gen == owner_gen && source != 0; }
+
+  // Atomic batch enqueue: either every event in the report fits or none is
+  // written, so the caller can return kIOReturnNoSpace without mutating its
+  // button state. On teardown of a non-final sibling connection, set
+  // drop_scroll_if_full=true to evict stale rotary scroll items before
+  // dropping key releases.
+  bool push_batch(int gen, const ControlEvent* batch, size_t n, bool drop_scroll_if_full = false) {
+    if (!is_owner(gen)) return false;
+    if (n == 0) return true;
+    if (n > capacity) return false;
+    if (capacity - count < n) {
+      if (!drop_scroll_if_full) return false;
+      // Compact out scroll entries first so key-up releases always fit.
+      ControlEvent kept[capacity];
+      unsigned kept_n = 0;
+      for (unsigned i = 0; i < count; ++i) {
+        const ControlEvent& e = events[(head + i) % capacity];
+        if (!e.is_scroll) kept[kept_n++] = e;
+      }
+      // If non-scroll items still overflow, drop oldest entries to make room
+      // for the teardown key releases.
+      unsigned drop = (kept_n + n > capacity) ? static_cast<unsigned>(kept_n + n - capacity) : 0;
+      unsigned keep = kept_n - drop;
+      for (unsigned i = 0; i < keep; ++i) events[i] = kept[drop + i];
+      head = 0;
+      count = keep;
+    }
+    for (size_t i = 0; i < n; ++i) {
+      ControlEvent ev = batch[i];
+      ev.owner_gen = gen;
+      events[(head + count) % capacity] = ev;
+      ++count;
+    }
+    return true;
+  }
+
+  bool pop(ControlEvent& out) {
+    if (!count) return false;
+    out = events[head];
+    head = (head + 1) % capacity;
+    --count;
+    return true;
+  }
+
+  // Same crash-safe wake ordering as TouchQueue::release_process: clear
+  // ownership and buffered events, run wake(), then clear producer_pid.
+  bool release_process(int32_t pid, auto wake) {
+    if (pid <= 0 || pid != producer_pid) return false;
+    source = 0;
+    owner_gen = 0;
+    refs = 0;
+    head = count = 0;
+    wake();
+    producer_pid = 0;
+    return true;
+  }
+
+  bool detach(int gen, auto wake, bool* was_last = nullptr) {
+    if (was_last) *was_last = false;
+    if (gen == 0 || gen != owner_gen || refs == 0) return false;
+    if (--refs > 0) return true;
+    if (was_last) *was_last = true;
+    return release_process(producer_pid, wake);
   }
 };
 
@@ -158,6 +273,150 @@ inline int32_t read_sbits(const uint8_t* data, size_t data_len, uint16_t bit_off
   return static_cast<int32_t>(u);
 }
 
+// Shared USB HID 1.11 short-item parser primitives used by both the
+// touchscreen and physical-control descriptor parsers.
+struct HidShortItem {
+  uint8_t type = 0;
+  uint8_t tag = 0;
+  size_t len = 0;
+  uint32_t uval = 0;
+};
+
+struct HidGlobalState {
+  uint16_t usage_page = 0;
+  int32_t logical_min = 0;
+  int32_t logical_max = 0;
+  bool has_lmin = false;
+  bool has_lmax = false;
+  uint32_t report_size = 0;
+  uint32_t report_count = 0;
+  uint8_t report_id = 0;
+};
+
+struct HidLocalState {
+  static constexpr size_t kMaxUsages = 64;
+  uint32_t usages[kMaxUsages]{};
+  size_t usage_count = 0;
+  bool overflow = false;
+  bool has_min = false;
+  bool has_max = false;
+  uint32_t usage_min = 0;
+  uint32_t usage_max = 0;
+
+  void clear() {
+    usage_count = 0;
+    overflow = false;
+    has_min = has_max = false;
+    usage_min = usage_max = 0;
+  }
+
+  uint32_t usage_for(uint32_t index) const {
+    if (usage_count > 0) return usages[index < usage_count ? index : (usage_count - 1)];
+    if (has_min && has_max && usage_max >= usage_min) {
+      return (usage_min + index <= usage_max) ? (usage_min + index) : usage_max;
+    }
+    return 0;
+  }
+};
+
+inline bool next_hid_item(std::string_view descriptor, size_t& pos, HidShortItem& item) {
+  if (pos >= descriptor.size()) return false;
+  uint8_t prefix = static_cast<uint8_t>(descriptor[pos++]);
+  if (prefix == 0xfe) return false;  // reject long items
+  uint8_t size_code = prefix & 0x03u;
+  size_t len = (size_code == 3u) ? 4u : size_code;
+  if (pos + len > descriptor.size()) return false;
+  uint32_t uval = 0;
+  for (size_t i = 0; i < len; ++i) {
+    uval |= static_cast<uint32_t>(static_cast<uint8_t>(descriptor[pos + i])) << (8u * i);
+  }
+  pos += len;
+  item.type = (prefix >> 2) & 0x03u;
+  item.tag = (prefix >> 4) & 0x0fu;
+  item.len = len;
+  item.uval = uval;
+  return true;
+}
+
+inline bool apply_hid_global(const HidShortItem& item, HidGlobalState& g,
+                             HidGlobalState (&stack)[4], int& sp, bool& saw_any_report_id) {
+  if (item.tag > 0xbu) return false;
+  switch (item.tag) {
+    case 0x0u:  // Usage Page
+      if (item.uval > 0xffffu) return false;
+      g.usage_page = static_cast<uint16_t>(item.uval);
+      return true;
+    case 0x1u:  // Logical Minimum
+      g.logical_min = sign_extend_hid(item.uval, item.len);
+      g.has_lmin = true;
+      return true;
+    case 0x2u: {  // Logical Maximum (handle unsigned OEM encodings such as 0..255 = 15 00 25 FF)
+      int32_t sv = sign_extend_hid(item.uval, item.len);
+      if (g.has_lmin && g.logical_min >= 0 && sv < g.logical_min && item.uval <= 0x7fffffffu) {
+        sv = static_cast<int32_t>(item.uval);
+      }
+      g.logical_max = sv;
+      g.has_lmax = true;
+      return true;
+    }
+    case 0x7u:  // Report Size
+      if (item.uval > 64u) return false;
+      g.report_size = item.uval;
+      return true;
+    case 0x8u:  // Report ID
+      if (item.uval == 0u || item.uval > 255u) return false;
+      g.report_id = static_cast<uint8_t>(item.uval);
+      saw_any_report_id = true;
+      return true;
+    case 0x9u:  // Report Count
+      if (item.uval > 128u) return false;
+      g.report_count = item.uval;
+      return true;
+    case 0xau:  // Push
+      if (item.len != 0u || sp >= 4) return false;
+      stack[sp++] = g;
+      return true;
+    case 0xbu:  // Pop
+      if (item.len != 0u || sp <= 0) return false;
+      g = stack[--sp];
+      return true;
+    default:
+      return true;
+  }
+}
+
+inline bool apply_hid_local(const HidShortItem& item, const HidGlobalState& g, HidLocalState& local) {
+  if (item.tag > 0xau) return false;
+  auto expand = [&] {
+    return (item.len == 4u)
+               ? item.uval
+               : ((static_cast<uint32_t>(g.usage_page) << 16) | (item.uval & 0xffffu));
+  };
+  switch (item.tag) {
+    case 0x0u:  // Usage
+      if (local.usage_count < HidLocalState::kMaxUsages) {
+        local.usages[local.usage_count++] = expand();
+      } else {
+        local.overflow = true;
+      }
+      return true;
+    case 0x1u:  // Usage Minimum
+      local.usage_min = expand();
+      local.has_min = true;
+      return true;
+    case 0x2u:  // Usage Maximum
+      local.usage_max = expand();
+      local.has_max = true;
+      return true;
+    default:
+      return true;
+  }
+}
+
+// Strict fast-path for xcertplay's 109-byte two-finger touchscreen descriptor.
+// Wire report format: 12 bytes (two 6-byte contact slots, no Report ID):
+//   [slot:u8 (0 or 1), touch:u8 (0 or 1, 7 padding bits 0), x:u16-le, y:u16-le] * 2
+// Coordinates must stay within the matching 16-bit logical X/Y maxima.
 inline bool parse_xcertplay_descriptor(std::string_view descriptor, TouchLayout* out) {
   if (!out || descriptor.size() != 109) return false;
   auto take = [&](std::initializer_list<uint8_t> items) {
@@ -204,34 +463,21 @@ inline bool parse_xcertplay_descriptor(std::string_view descriptor, TouchLayout*
 }
 
 // General USB HID 1.11 Touch Screen descriptor parser supporting both OEM
-// factory CarPlay head units (single-touch, parallel multi-touch, and serial
-// contact-ID multi-touch with or without Report IDs) and xcertplay's 109-byte
-// two-finger layout.
+// factory CarPlay head units (single-touch, parallel multi-touch, and serial /
+// split-frame contact-ID multi-touch with or without Report IDs) and
+// xcertplay's 109-byte two-finger layout.
 inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
   if (!out || descriptor.empty() || descriptor.size() > 1024) return false;
   if (parse_xcertplay_descriptor(descriptor, out)) return true;
 
-  struct Global {
-    uint16_t usage_page = 0;
-    int32_t logical_min = 0;
-    int32_t logical_max = 0;
-    bool has_lmin = false;
-    bool has_lmax = false;
-    uint32_t report_size = 0;
-    uint32_t report_count = 0;
-    uint8_t report_id = 0;
-  };
   struct ReportBits {
     uint8_t id = 0;
     uint16_t bits = 0;
   };
-  Global stack[4]{};
+  HidGlobalState stack[4]{};
   int sp = 0;
-  Global g{};
-  uint32_t local_usages[64]{};
-  size_t local_usage_count = 0;
-  bool has_min = false, has_max = false;
-  uint32_t usage_min = 0, usage_max = 0;
+  HidGlobalState g{};
+  HidLocalState local{};
 
   int depth = 0;
   int touchscreen_depth = 0;
@@ -260,97 +506,27 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
 
   size_t pos = 0;
   while (pos < descriptor.size()) {
-    uint8_t prefix = static_cast<uint8_t>(descriptor[pos++]);
-    if (prefix == 0xfe) return false;  // reject long items
-    uint8_t size_code = prefix & 0x03u;
-    size_t len = (size_code == 3u) ? 4u : size_code;
-    if (pos + len > descriptor.size()) return false;
-    uint32_t uval = 0;
-    for (size_t i = 0; i < len; ++i) {
-      uval |= static_cast<uint32_t>(static_cast<uint8_t>(descriptor[pos + i])) << (8u * i);
-    }
-    pos += len;
+    HidShortItem item{};
+    if (!next_hid_item(descriptor, pos, item)) return false;
 
-    uint8_t type = (prefix >> 2) & 0x03u;
-    uint8_t tag = (prefix >> 4) & 0x0fu;
-
-    if (type == 1u) {  // Global
+    if (item.type == 1u) {  // Global
       if (depth == 0 && saw_touchscreen) dangling_after_close = true;
-      if (tag > 0xbu) return false;
-      switch (tag) {
-        case 0x0u:
-          if (uval > 0xffffu) return false;
-          g.usage_page = static_cast<uint16_t>(uval);
-          break;
-        case 0x1u:  // Logical Minimum
-          g.logical_min = sign_extend_hid(uval, len);
-          g.has_lmin = true;
-          break;
-        case 0x2u: {  // Logical Maximum (handle unsigned OEM encodings when min >= 0)
-          int32_t sv = sign_extend_hid(uval, len);
-          if (g.has_lmin && g.logical_min >= 0 && sv < g.logical_min && uval <= 0x7fffffffu) {
-            sv = static_cast<int32_t>(uval);
-          }
-          g.logical_max = sv;
-          g.has_lmax = true;
-          break;
-        }
-        case 0x7u:  // Report Size
-          if (uval > 64u) return false;
-          g.report_size = uval;
-          break;
-        case 0x8u:  // Report ID
-          if (uval == 0u || uval > 255u) return false;
-          g.report_id = static_cast<uint8_t>(uval);
-          saw_any_report_id = true;
-          break;
-        case 0x9u:  // Report Count
-          if (uval > 128u) return false;
-          g.report_count = uval;
-          break;
-        case 0xau:  // Push
-          if (len != 0u || sp >= 4) return false;
-          stack[sp++] = g;
-          break;
-        case 0xbu:  // Pop
-          if (len != 0u || sp <= 0) return false;
-          g = stack[--sp];
-          break;
-        default:
-          break;
-      }
-    } else if (type == 2u) {  // Local
+      if (!apply_hid_global(item, g, stack, sp, saw_any_report_id)) return false;
+    } else if (item.type == 2u) {  // Local
       if (depth == 0 && saw_touchscreen) dangling_after_close = true;
-      if (tag > 0xau) return false;
-      switch (tag) {
-        case 0x0u: {
-          uint32_t full = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          if (local_usage_count < std::size(local_usages)) local_usages[local_usage_count++] = full;
-          break;
-        }
-        case 0x1u:
-          usage_min = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          has_min = true;
-          break;
-        case 0x2u:
-          usage_max = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          has_max = true;
-          break;
-        default:
-          break;
-      }
-    } else if (type == 0u) {  // Main
-      if (tag == 0xau) {  // Collection
+      if (!apply_hid_local(item, g, local)) return false;
+    } else if (item.type == 0u) {  // Main
+      if (item.tag == 0xau) {  // Collection
         dangling_after_close = false;
         if (++depth > 8) return false;
-        uint32_t col_usage = local_usage_count > 0 ? local_usages[local_usage_count - 1] : 0;
+        uint32_t col_usage = local.usage_count > 0 ? local.usages[local.usage_count - 1] : 0;
         uint16_t col_page = static_cast<uint16_t>(col_usage >> 16);
         uint16_t col_id = static_cast<uint16_t>(col_usage & 0xffffu);
-        if (depth == 1 && uval == 0x01u && col_page == 0x0du && col_id == 0x04u) {
+        if (depth == 1 && item.uval == 0x01u && col_page == 0x0du && col_id == 0x04u) {
           touchscreen_depth = depth;
           saw_touchscreen = true;
         } else if (touchscreen_depth > 0 && finger_depth == 0 &&
-                   (uval == 0x00u || uval == 0x02u) && col_page == 0x0du && col_id == 0x22u) {
+                   (item.uval == 0x00u || item.uval == 0x02u) && col_page == 0x0du && col_id == 0x22u) {
           if (implicit_single_slot) return false;
           finger_depth = depth;
           if (layout.slot_count < kMaxTouchSlots) {
@@ -360,18 +536,17 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
             cur_slot = -1;
           }
         } else if (touchscreen_depth > 0 && depth > touchscreen_depth) {
-          // Reject unknown nested collections inside Touch Screen when they have a malformed usage/type.
           if (col_page != 0x0du && col_page != 0x01u) return false;
-          if (col_page == 0x0du && col_id == 0x22u && uval != 0x00u && uval != 0x02u) return false;
+          if (col_page == 0x0du && col_id == 0x22u && item.uval != 0x00u && item.uval != 0x02u) return false;
         }
-      } else if (tag == 0xcu) {  // End Collection
+      } else if (item.tag == 0xcu) {  // End Collection
         if (depth == finger_depth) {
           finger_depth = 0;
           cur_slot = -1;
         }
         if (depth == touchscreen_depth) touchscreen_depth = 0;
         if (--depth < 0) return false;
-      } else if (tag == 0x8u) {  // Input
+      } else if (item.tag == 0x8u) {  // Input
         if (depth <= 0 || g.report_size == 0u || g.report_count == 0u) return false;
         if (g.report_id == 0u) saw_unnumbered_input = true;
         if (saw_any_report_id && saw_unnumbered_input) return false;
@@ -380,34 +555,27 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
         uint32_t span = g.report_size * g.report_count;
         if (rep->bits + span > 2048u) return false;
 
-        bool is_const = (uval & 0x01u) != 0u;
-        bool is_var = (uval & 0x02u) != 0u;
+        bool is_const = (item.uval & 0x01u) != 0u;
+        bool is_var = (item.uval & 0x02u) != 0u;
 
         if (touchscreen_depth > 0 && !is_const && is_var) {
-          if (local_usage_count == 0 && !(has_min && has_max)) return false;
+          if (local.usage_count == 0 && !(local.has_min && local.has_max)) return false;
           for (uint32_t i = 0; i < g.report_count; ++i) {
-            uint32_t full = 0;
-            if (local_usage_count > 0) {
-              full = local_usages[i < local_usage_count ? i : (local_usage_count - 1)];
-            } else if (has_min && has_max && usage_max >= usage_min) {
-              full = (usage_min + i <= usage_max) ? (usage_min + i) : usage_max;
-            }
+            uint32_t full = local.usage_for(i);
             uint16_t page = static_cast<uint16_t>(full >> 16);
             uint16_t usage = static_cast<uint16_t>(full & 0xffffu);
             uint16_t boff = static_cast<uint16_t>(rep->bits + i * g.report_size);
             int32_t lmin = g.has_lmin ? g.logical_min : 0;
-            int32_t lmax = g.has_lmax ? g.logical_max : ((g.report_size < 32u) ? static_cast<int32_t>((1u << g.report_size) - 1u) : 0x7fffffff);
+            int32_t lmax = g.has_lmax ? g.logical_max
+                                      : ((g.report_size < 32u) ? static_cast<int32_t>((1u << g.report_size) - 1u) : 0x7fffffff);
 
             bool is_contact_usage =
                 (page == 0x0du && (usage == 0x42u || usage == 0x33u || usage == 0x32u || usage == 0x38u || usage == 0x51u)) ||
                 (page == 0x01u && (usage == 0x30u || usage == 0x31u)) ||
                 (page == 0x09u && usage == 0x01u);
 
-            if (is_contact_usage && finger_depth == 0 && depth > touchscreen_depth) {
-              return false;
-            }
+            if (is_contact_usage && finger_depth == 0 && depth > touchscreen_depth) return false;
             if (is_contact_usage && finger_depth == 0 && depth == touchscreen_depth && cur_slot < 0) {
-              // Single-touch descriptor with fields directly under Touch Screen.
               if (layout.slot_count == 0) {
                 cur_slot = static_cast<int>(layout.slot_count++);
                 layout.slots[cur_slot] = {};
@@ -450,21 +618,16 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
           }
         }
         rep->bits = static_cast<uint16_t>(rep->bits + span);
-      } else if (tag != 0x9u && tag != 0xbu) {
+      } else if (item.tag != 0x9u && item.tag != 0xbu) {
         return false;
       }
-      // Every Main item clears Local state per USB HID 1.11 section 6.2.2.8.
-      local_usage_count = 0;
-      has_min = has_max = false;
-      usage_min = usage_max = 0;
+      local.clear();
     } else {
       return false;
     }
   }
 
   if (depth != 0 || sp != 0 || !saw_touchscreen || !have_touch_report_id || dangling_after_close) return false;
-
-  // Every declared Finger slot must be complete (tip + X + Y) with matching coordinate spans.
   if (layout.slot_count == 0) return false;
   int32_t span_x = 0, span_y = 0;
   bool first_has_slot = false;
@@ -483,7 +646,6 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
     }
   }
 
-  // Verify report size for the touch report ID is byte-aligned and non-empty.
   uint16_t touch_bits = 0;
   for (size_t i = 0; i < report_count; ++i) {
     if (reports[i].id == touch_report_id) {
@@ -503,97 +665,229 @@ inline bool parse_descriptor(std::string_view descriptor, TouchLayout* out) {
   return true;
 }
 
+// Per-connection multi-touch state tracker. Dynamically maps arbitrary HID
+// Contact IDs into the 5 internal finger slots without modulo collisions,
+// handles HID split-frame multi-touch continuation packets (Contact Count == 0
+// while pending_contacts > 0), and emits a full 5-finger absolute snapshot on
+// every report so queue overflow can safely replace the tail frame.
+struct TouchTracker {
+  static constexpr uint32_t kFreeId = 0xffffffffu;
+  Contact finger[kMaxTouchSlots]{};
+  uint32_t slot_id[kMaxTouchSlots]{kFreeId, kFreeId, kFreeId, kFreeId, kFreeId};
+  uint32_t pending_contacts = 0;
+  uint8_t frame_seen_mask = 0;
+  bool in_split_frame = false;
+  bool saw_multi_cc = false;
+
+  void reset() {
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+      finger[i] = {};
+      slot_id[i] = kFreeId;
+    }
+    pending_contacts = 0;
+    frame_seen_mask = 0;
+    in_split_frame = false;
+    saw_multi_cc = false;
+  }
+
+  int find_slot(uint32_t id) const {
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+      if (slot_id[i] == id) return static_cast<int>(i);
+    }
+    return -1;
+  }
+
+  int alloc_slot(uint32_t id) {
+    int existing = find_slot(id);
+    if (existing >= 0) return existing;
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+      if (slot_id[i] == kFreeId) {
+        slot_id[i] = id;
+        return static_cast<int>(i);
+      }
+    }
+    return -1;
+  }
+
+  bool decode(const TouchLayout& layout, std::string_view report, Contact (&out)[kMaxTouchSlots]) {
+    if (!layout.width || !layout.height || layout.slot_count == 0 || report.size() != layout.report_bytes)
+      return false;
+    const uint8_t* payload = reinterpret_cast<const uint8_t*>(report.data());
+    size_t payload_len = report.size();
+    if (layout.uses_report_ids) {
+      if (payload_len < 1u || payload[0] != layout.report_id) return false;
+      ++payload;
+      --payload_len;
+    }
+
+    if (layout.strict_xcertplay) {
+      if (payload_len != 12u) return false;
+      Contact next[kMaxTouchSlots]{};
+      for (int i = 0; i < 2; ++i) {
+        const char* p = reinterpret_cast<const char*>(payload) + 6 * i;
+        if (p[0] != i || static_cast<uint8_t>(p[1]) > 1) return false;
+        uint16_t x = read_le16(p + 2), y = read_le16(p + 4);
+        if (x > layout.width || y > layout.height) return false;
+        next[i] = {p[1] != 0, static_cast<float>(x) / layout.width, static_cast<float>(y) / layout.height};
+      }
+      reset();
+      for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+        finger[i] = next[i];
+        out[i] = next[i];
+      }
+      return true;
+    }
+
+    auto read_tip = [&](const TouchSlotLayout& sl) -> bool {
+      bool down = read_ubits(payload, payload_len, sl.tip.bit_offset, sl.tip.bit_size) != 0u;
+      if (sl.in_range.present &&
+          read_ubits(payload, payload_len, sl.in_range.bit_offset, sl.in_range.bit_size) == 0u) {
+        down = false;
+      }
+      return down;
+    };
+
+    uint32_t nslots = layout.slot_count;
+    bool cc_frame_active = false;
+    if (layout.contact_count.present) {
+      uint32_t cc = read_ubits(payload, payload_len, layout.contact_count.bit_offset, layout.contact_count.bit_size);
+      if (cc > 0u) {
+        if (cc > 1u) saw_multi_cc = true;
+        in_split_frame = true;
+        pending_contacts = cc;
+        frame_seen_mask = 0;
+        cc_frame_active = true;
+        nslots = std::min<uint32_t>(pending_contacts, layout.slot_count);
+      } else if (in_split_frame && pending_contacts > 0u) {
+        // HID split-frame continuation packet: Contact Count == 0 carries the
+        // remaining contacts for the current frame, never a lift-all signal.
+        cc_frame_active = true;
+        nslots = std::min<uint32_t>(pending_contacts, layout.slot_count);
+      } else {
+        // Not inside a split-frame: Contact Count == 0 with all tips up is an
+        // explicit lift-all report; if any slot still reports tip down, treat
+        // the device as one that leaves Contact Count zero and decode normally.
+        bool any_down = false;
+        for (uint8_t i = 0; i < layout.slot_count; ++i) {
+          if (read_tip(layout.slots[i])) {
+            any_down = true;
+            break;
+          }
+        }
+        if (!any_down) {
+          for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+            finger[i].down = false;
+            slot_id[i] = kFreeId;
+            out[i] = finger[i];
+          }
+          pending_contacts = 0;
+          frame_seen_mask = 0;
+          in_split_frame = false;
+          return true;
+        }
+      }
+    }
+
+    uint8_t pkt_down_mask = 0;
+    for (uint32_t i = 0; i < nslots; ++i) {
+      const TouchSlotLayout& sl = layout.slots[i];
+      bool down = read_tip(sl);
+      int32_t raw_x = (sl.x.logical_min < 0)
+                          ? read_sbits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size)
+                          : static_cast<int32_t>(read_ubits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size));
+      int32_t raw_y = (sl.y.logical_min < 0)
+                          ? read_sbits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size)
+                          : static_cast<int32_t>(read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size));
+
+      if (raw_x < sl.x.logical_min) raw_x = sl.x.logical_min;
+      if (raw_x > sl.x.logical_max) raw_x = sl.x.logical_max;
+      if (raw_y < sl.y.logical_min) raw_y = sl.y.logical_min;
+      if (raw_y > sl.y.logical_max) raw_y = sl.y.logical_max;
+
+      float fx = static_cast<float>(raw_x - sl.x.logical_min) /
+                 static_cast<float>(sl.x.logical_max - sl.x.logical_min);
+      float fy = static_cast<float>(raw_y - sl.y.logical_min) /
+                 static_cast<float>(sl.y.logical_max - sl.y.logical_min);
+
+      if (sl.slot.present) {
+        uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
+        if (down) {
+          int s = alloc_slot(cid);
+          if (s >= 0) {
+            finger[s] = {true, fx, fy};
+            pkt_down_mask |= static_cast<uint8_t>(1u << s);
+            frame_seen_mask |= static_cast<uint8_t>(1u << s);
+          }
+        } else {
+          int s = find_slot(cid);
+          // Ignore trailing zero-padded unused slots that collide with an active
+          // contact ID already reported down in this same packet.
+          if (s >= 0 && !(pkt_down_mask & (1u << s))) {
+            finger[s] = {false, fx, fy};
+            slot_id[s] = kFreeId;
+            frame_seen_mask |= static_cast<uint8_t>(1u << s);
+          }
+        }
+      } else {
+        size_t s = i;
+        finger[s] = {down, fx, fy};
+        if (down) pkt_down_mask |= static_cast<uint8_t>(1u << s);
+        else slot_id[s] = kFreeId;
+        frame_seen_mask |= static_cast<uint8_t>(1u << s);
+      }
+    }
+
+    if (cc_frame_active) {
+      pending_contacts = (pending_contacts > nslots) ? (pending_contacts - nslots) : 0u;
+      if (pending_contacts == 0u) {
+        in_split_frame = false;
+        // On devices that report full-frame Contact Count (parallel multi-slot or
+        // split-frame serial), lift any previously active contact omitted from
+        // the completed frame.
+        if (saw_multi_cc || layout.slot_count >= 2u) {
+          for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+            if (finger[i].down && !(frame_seen_mask & (1u << i))) {
+              finger[i].down = false;
+              slot_id[i] = kFreeId;
+            }
+          }
+        }
+      }
+    } else if (!layout.contact_count.present && !layout.slots[0].slot.present) {
+      for (size_t i = layout.slot_count; i < kMaxTouchSlots; ++i) {
+        finger[i] = {};
+        slot_id[i] = kFreeId;
+      }
+    }
+
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) out[i] = finger[i];
+    return true;
+  }
+};
+
+// Stateless single-packet helper for unit tests.
 inline bool decode_report_contacts(const TouchLayout& layout, std::string_view report,
                                    Contact (&contacts)[kMaxTouchSlots], uint8_t& valid_mask,
                                    bool& serial_mode) {
   valid_mask = 0;
   serial_mode = layout.serial_contacts;
-  if (!layout.width || !layout.height || layout.slot_count == 0 || report.size() != layout.report_bytes)
-    return false;
-  const uint8_t* payload = reinterpret_cast<const uint8_t*>(report.data());
-  size_t payload_len = report.size();
-  if (layout.uses_report_ids) {
-    if (payload_len < 1u || payload[0] != layout.report_id) return false;
-    ++payload;
-    --payload_len;
-  }
-
-  Contact next[kMaxTouchSlots]{};
+  TouchTracker tracker{};
+  if (!tracker.decode(layout, report, contacts)) return false;
   if (layout.strict_xcertplay) {
-    if (payload_len != 12u) return false;
-    for (int i = 0; i < 2; ++i) {
-      const char* p = reinterpret_cast<const char*>(payload) + 6 * i;
-      if (p[0] != i || static_cast<uint8_t>(p[1]) > 1) return false;
-      uint16_t x = read_le16(p + 2), y = read_le16(p + 4);
-      if (x > layout.width || y > layout.height) return false;
-      next[i] = {p[1] != 0, static_cast<float>(x) / layout.width, static_cast<float>(y) / layout.height};
-    }
-    contacts[0] = next[0];
-    contacts[1] = next[1];
     valid_mask = 0x03u;
     serial_mode = false;
-    return true;
+  } else {
+    valid_mask = tracker.frame_seen_mask ? tracker.frame_seen_mask
+                                         : static_cast<uint8_t>((1u << kMaxTouchSlots) - 1u);
   }
-
-  uint8_t mask = 0;
-  for (uint8_t i = 0; i < layout.slot_count; ++i) {
-    const TouchSlotLayout& sl = layout.slots[i];
-    uint32_t raw_tip = read_ubits(payload, payload_len, sl.tip.bit_offset, sl.tip.bit_size);
-    bool down = (raw_tip != 0u);
-    if (sl.in_range.present) {
-      uint32_t raw_range = read_ubits(payload, payload_len, sl.in_range.bit_offset, sl.in_range.bit_size);
-      if (raw_range == 0u) down = false;
-    }
-    int32_t raw_x = (sl.x.logical_min < 0)
-                        ? read_sbits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size)
-                        : static_cast<int32_t>(read_ubits(payload, payload_len, sl.x.bit_offset, sl.x.bit_size));
-    int32_t raw_y = (sl.y.logical_min < 0)
-                        ? read_sbits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size)
-                        : static_cast<int32_t>(read_ubits(payload, payload_len, sl.y.bit_offset, sl.y.bit_size));
-
-    if (raw_x < sl.x.logical_min) raw_x = sl.x.logical_min;
-    if (raw_x > sl.x.logical_max) raw_x = sl.x.logical_max;
-    if (raw_y < sl.y.logical_min) raw_y = sl.y.logical_min;
-    if (raw_y > sl.y.logical_max) raw_y = sl.y.logical_max;
-
-    float fx = static_cast<float>(raw_x - sl.x.logical_min) /
-               static_cast<float>(sl.x.logical_max - sl.x.logical_min);
-    float fy = static_cast<float>(raw_y - sl.y.logical_min) /
-               static_cast<float>(sl.y.logical_max - sl.y.logical_min);
-
-    uint8_t target = i;
-    if (sl.slot.present) {
-      uint32_t id = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
-      target = static_cast<uint8_t>(id < kMaxTouchSlots ? id : (id % kMaxTouchSlots));
-    }
-    next[target] = {down, fx, fy};
-    mask |= static_cast<uint8_t>(1u << target);
-  }
-
-  // Serial multi-touch: if Contact Count == 0, lift every finger.
-  if (serial_mode && layout.contact_count.present) {
-    uint32_t cc = read_ubits(payload, payload_len, layout.contact_count.bit_offset, layout.contact_count.bit_size);
-    if (cc == 0u) {
-      serial_mode = false;
-      for (size_t i = 0; i < kMaxTouchSlots; ++i) next[i].down = false;
-      mask = (1u << kMaxTouchSlots) - 1u;
-    }
-  }
-
-  for (size_t i = 0; i < kMaxTouchSlots; ++i) {
-    if (mask & (1u << i)) contacts[i] = next[i];
-    else if (!serial_mode) contacts[i] = {};
-  }
-  valid_mask = mask;
   return true;
 }
 
 // Compatibility overload for two-finger tests.
 inline bool decode_report(const TouchLayout& layout, std::string_view report, Contact (&contacts)[2]) {
+  TouchTracker tracker{};
   Contact full[kMaxTouchSlots]{};
-  uint8_t mask = 0;
-  bool serial = false;
-  if (!decode_report_contacts(layout, report, full, mask, serial)) return false;
+  if (!tracker.decode(layout, report, full)) return false;
   contacts[0] = full[0];
   contacts[1] = full[1];
   return true;
@@ -601,6 +895,19 @@ inline bool decode_report(const TouchLayout& layout, std::string_view report, Co
 
 // CarPlay steering wheel, console button, telephony, D-Pad, and rotary knob
 // HID support (USB HID 1.11 short-item parser).
+inline bool is_supported_button_usage(uint16_t page, uint16_t usage) {
+  if (page == 0x0cu) return usage >= 1u && usage <= 0x2ffu;
+  if (page == 0x0bu) return usage >= 1u && usage <= 0xffu;
+  if (page == 0x01u) {
+    return usage == 0x30u || usage == 0x31u ||
+           usage == 0x37u || usage == 0x38u || usage == 0x39u ||
+           (usage >= 0x80u && usage <= 0x9fu);
+  }
+  if (page == 0x07u) return usage >= 4u && usage <= 0xe7u;
+  if (page == 0x09u) return usage >= 1u && usage <= 0x10u;
+  return false;
+}
+
 struct ButtonField {
   uint8_t report_id = 0;
   uint16_t bit_offset = 0;
@@ -611,6 +918,7 @@ struct ButtonField {
   bool is_hat = false;
   bool is_axis = false;
   bool is_array = false;
+  uint8_t array_group = 0;
   int32_t logical_min = 0;
   int32_t logical_max = 1;
 };
@@ -620,14 +928,44 @@ struct ButtonReportSize {
   uint16_t total_bits = 0;
 };
 
+struct ButtonArrayGroup {
+  static constexpr size_t kMaxEntries = 32;
+  uint8_t report_id = 0;
+  int32_t logical_min = 0;
+  int32_t logical_max = 0;
+  bool is_range = false;
+  uint16_t page = 0;
+  uint16_t usage_min = 0;
+  uint16_t usage_max = 0;
+  uint8_t usage_count = 0;
+  uint16_t usages[kMaxEntries]{};
+
+  uint16_t map_selector(int32_t raw) const {
+    if (raw < logical_min || raw > logical_max) return 0;
+    uint32_t idx = static_cast<uint32_t>(raw - logical_min);
+    uint16_t usage = 0;
+    if (is_range) {
+      if (idx > static_cast<uint32_t>(usage_max - usage_min)) return 0;
+      usage = static_cast<uint16_t>(usage_min + idx);
+    } else {
+      if (idx >= usage_count) return 0;
+      usage = usages[idx];
+    }
+    return is_supported_button_usage(page, usage) ? usage : 0;
+  }
+};
+
 struct ButtonLayout {
   static constexpr size_t kMaxFields = 64;
   static constexpr size_t kMaxReports = 16;
+  static constexpr size_t kMaxArrayGroups = 4;
   bool uses_report_ids = false;
   uint8_t field_count = 0;
   uint8_t report_count = 0;
+  uint8_t array_group_count = 0;
   ButtonField fields[kMaxFields]{};
   ButtonReportSize reports[kMaxReports]{};
+  ButtonArrayGroup array_groups[kMaxArrayGroups]{};
 
   size_t expected_bytes(uint8_t report_id) const {
     for (uint8_t i = 0; i < report_count; ++i) {
@@ -644,8 +982,15 @@ struct ButtonState {
   uint64_t pressed_mask = 0;
   uint8_t hat_dir_mask = 0;   // bit 0: Up, 1: Down, 2: Right, 3: Left
   uint8_t axis_dir_mask = 0;  // bit 0: Up (-Y), 1: Down (+Y), 2: Right (+X), 3: Left (-X)
-  uint8_t array_count = 0;
-  uint16_t array_usages[kMaxArrayUsages]{};
+  uint8_t array_count[ButtonLayout::kMaxArrayGroups]{};
+  uint16_t array_usages[ButtonLayout::kMaxArrayGroups][kMaxArrayUsages]{};
+
+  bool has_array_pressed() const {
+    for (size_t g = 0; g < ButtonLayout::kMaxArrayGroups; ++g) {
+      if (array_count[g] != 0) return true;
+    }
+    return false;
+  }
 };
 
 struct KeyEdge {
@@ -660,36 +1005,13 @@ struct ScrollDelta {
   int32_t z = 0;
 };
 
-inline bool is_supported_button_usage(uint16_t page, uint16_t usage) {
-  if (page == 0x0cu) return usage >= 1u && usage <= 0x2ffu;
-  if (page == 0x0bu) return usage >= 1u && usage <= 0xffu;
-  if (page == 0x01u) {
-    return usage == 0x30u || usage == 0x31u ||
-           usage == 0x37u || usage == 0x38u || usage == 0x39u ||
-           (usage >= 0x80u && usage <= 0x9fu);
-  }
-  if (page == 0x07u) return usage >= 4u && usage <= 0xe7u;
-  if (page == 0x09u) return usage >= 1u && usage <= 0x10u;
-  return false;
-}
-
 inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* out) {
   if (!out || descriptor.empty() || descriptor.size() > 1024) return false;
-  struct Global {
-    uint16_t usage_page = 0;
-    int32_t logical_min = 0;
-    int32_t logical_max = 1;
-    uint32_t report_size = 0;
-    uint32_t report_count = 0;
-    uint8_t report_id = 0;
-  };
-  Global stack[4]{};
+  HidGlobalState stack[4]{};
   int sp = 0;
-  Global g{};
-  uint32_t local_usages[64]{};
-  size_t local_usage_count = 0;
-  bool has_min = false, has_max = false;
-  uint32_t usage_min = 0, usage_max = 0;
+  HidGlobalState g{};
+  g.logical_max = 1;
+  HidLocalState local{};
   int collection_depth = 0;
   bool saw_any_report_id = false;
   bool saw_unnumbered_input = false;
@@ -708,87 +1030,24 @@ inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* o
 
   size_t pos = 0;
   while (pos < descriptor.size()) {
-    uint8_t prefix = static_cast<uint8_t>(descriptor[pos++]);
-    if (prefix == 0xfe) return false;  // reject long items
-    uint8_t size_code = prefix & 0x03u;
-    size_t len = (size_code == 3u) ? 4u : size_code;
-    if (pos + len > descriptor.size()) return false;
-    uint32_t uval = 0;
-    for (size_t i = 0; i < len; ++i) {
-      uval |= static_cast<uint32_t>(static_cast<uint8_t>(descriptor[pos + i])) << (8u * i);
-    }
-    pos += len;
+    HidShortItem item{};
+    if (!next_hid_item(descriptor, pos, item)) return false;
 
-    uint8_t type = (prefix >> 2) & 0x03u;
-    uint8_t tag = (prefix >> 4) & 0x0fu;
-
-    if (type == 1u) {  // Global
-      if (tag > 0xbu) return false;
-      switch (tag) {
-        case 0x0u:  // Usage Page
-          if (uval > 0xffffu) return false;
-          g.usage_page = static_cast<uint16_t>(uval);
-          break;
-        case 0x1u:  // Logical Minimum
-          g.logical_min = sign_extend_hid(uval, len);
-          break;
-        case 0x2u:  // Logical Maximum
-          g.logical_max = sign_extend_hid(uval, len);
-          break;
-        case 0x7u:  // Report Size
-          if (uval > 64u) return false;
-          g.report_size = uval;
-          break;
-        case 0x8u:  // Report ID
-          if (uval == 0u || uval > 255u) return false;
-          g.report_id = static_cast<uint8_t>(uval);
-          saw_any_report_id = true;
-          break;
-        case 0x9u:  // Report Count
-          if (uval > 128u) return false;
-          g.report_count = uval;
-          break;
-        case 0xau:  // Push
-          if (len != 0u || sp >= 4) return false;
-          stack[sp++] = g;
-          break;
-        case 0xbu:  // Pop
-          if (len != 0u || sp <= 0) return false;
-          g = stack[--sp];
-          break;
-        default:
-          break;
-      }
-    } else if (type == 2u) {  // Local
-      if (tag > 0xau) return false;
-      switch (tag) {
-        case 0x0u: {  // Usage
-          uint32_t full = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          if (local_usage_count < std::size(local_usages)) local_usages[local_usage_count++] = full;
-          break;
-        }
-        case 0x1u:  // Usage Minimum
-          usage_min = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          has_min = true;
-          break;
-        case 0x2u:  // Usage Maximum
-          usage_max = (len == 4u) ? uval : ((static_cast<uint32_t>(g.usage_page) << 16) | (uval & 0xffffu));
-          has_max = true;
-          break;
-        default:
-          break;
-      }
-    } else if (type == 0u) {  // Main
-      if (tag == 0xau) {  // Collection
+    if (item.type == 1u) {  // Global
+      if (!apply_hid_global(item, g, stack, sp, saw_any_report_id)) return false;
+    } else if (item.type == 2u) {  // Local
+      if (!apply_hid_local(item, g, local)) return false;
+    } else if (item.type == 0u) {  // Main
+      if (item.tag == 0xau) {  // Collection
         if (++collection_depth > 8) return false;
         if (collection_depth == 1) {
-          uint32_t col_usage = local_usage_count > 0 ? local_usages[local_usage_count - 1] : 0;
+          uint32_t col_usage = local.usage_count > 0 ? local.usages[local.usage_count - 1] : 0;
           uint16_t col_page = static_cast<uint16_t>(col_usage >> 16);
           if (col_page == 0x0du) return false;  // Digitizer / Touch Screen is never a button/knob device
         }
-      } else if (tag == 0xcu) {  // End Collection
+      } else if (item.tag == 0xcu) {  // End Collection
         if (--collection_depth < 0) return false;
-      } else if (tag == 0x8u) {  // Input
+      } else if (item.tag == 0x8u) {  // Input
         if (collection_depth <= 0 || g.report_size == 0u || g.report_count == 0u) return false;
         if (g.report_id == 0u) saw_unnumbered_input = true;
         if (saw_any_report_id && saw_unnumbered_input) return false;
@@ -797,18 +1056,15 @@ inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* o
         uint32_t span = g.report_size * g.report_count;
         if (rep->total_bits + span > 1024u) return false;
 
-        bool is_const = (uval & 0x01u) != 0u;
-        bool is_var = (uval & 0x02u) != 0u;
-        bool is_rel = (uval & 0x04u) != 0u;
+        bool is_const = (item.uval & 0x01u) != 0u;
+        bool is_var = (item.uval & 0x02u) != 0u;
+        bool is_rel = (item.uval & 0x04u) != 0u;
+        int32_t lmin = g.has_lmin ? g.logical_min : 0;
+        int32_t lmax = g.has_lmax ? g.logical_max : 1;
 
         if (!is_const && is_var) {
           for (uint32_t i = 0; i < g.report_count; ++i) {
-            uint32_t full_usage = 0;
-            if (local_usage_count > 0) {
-              full_usage = local_usages[i < local_usage_count ? i : (local_usage_count - 1)];
-            } else if (has_min && has_max && usage_max >= usage_min) {
-              full_usage = (usage_min + i <= usage_max) ? (usage_min + i) : usage_max;
-            }
+            uint32_t full_usage = local.usage_for(i);
             uint16_t page = static_cast<uint16_t>(full_usage >> 16);
             uint16_t usage = static_cast<uint16_t>(full_usage & 0xffffu);
             if (!is_supported_button_usage(page, usage)) continue;
@@ -822,9 +1078,8 @@ inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* o
             bool accept_hat = (!is_rel && g.report_size >= 3u && g.report_size <= 8u &&
                                page == 0x01u && usage == 0x39u);
             bool accept_axis = (!is_rel && g.report_size >= 2u && g.report_size <= 16u &&
-                                g.logical_min < g.logical_max &&
-                                ((g.logical_min < 0 && g.logical_max > 0) ||
-                                 (g.logical_max - g.logical_min) <= 255) &&
+                                lmin < lmax &&
+                                ((lmin < 0 && lmax > 0) || (lmax - lmin) <= 255) &&
                                 page == 0x01u && (usage == 0x30u || usage == 0x31u));
             if ((accept_button || accept_dial || accept_hat || accept_axis) &&
                 layout.field_count < ButtonLayout::kMaxFields) {
@@ -838,35 +1093,71 @@ inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* o
               f.is_hat = accept_hat;
               f.is_axis = accept_axis;
               f.is_array = false;
-              f.logical_min = g.logical_min;
-              f.logical_max = g.logical_max;
+              f.logical_min = lmin;
+              f.logical_max = lmax;
             }
           }
         } else if (!is_const && !is_var && !is_rel && g.usage_page == 0x0cu &&
                    (g.report_size == 8u || g.report_size == 16u) &&
-                   g.report_count <= ButtonState::kMaxArrayUsages) {
-          // Consumer Control Array Input (used by some OEM steering-wheel/console HID descriptors).
-          for (uint32_t i = 0; i < g.report_count && layout.field_count < ButtonLayout::kMaxFields; ++i) {
-            ButtonField& f = layout.fields[layout.field_count++];
-            f.report_id = g.report_id;
-            f.bit_offset = static_cast<uint16_t>(rep->total_bits + i * g.report_size);
-            f.bit_size = static_cast<uint8_t>(g.report_size);
-            f.page = 0x0cu;
-            f.usage = 0;
-            f.is_relative = false;
-            f.is_hat = false;
-            f.is_axis = false;
-            f.is_array = true;
-            f.logical_min = g.logical_min;
-            f.logical_max = g.logical_max;
+                   g.report_count <= ButtonState::kMaxArrayUsages &&
+                   lmin <= lmax &&
+                   layout.array_group_count < ButtonLayout::kMaxArrayGroups) {
+          // Consumer Control Array Input: build an explicit selector -> usage table
+          // from the descriptor's Usage list or Usage Minimum/Maximum range.
+          ButtonArrayGroup grp{};
+          grp.report_id = g.report_id;
+          grp.logical_min = lmin;
+          grp.logical_max = lmax;
+          grp.page = 0x0cu;
+          bool valid_map = false;
+          if (local.usage_count > 0 && !local.overflow &&
+              local.usage_count <= ButtonArrayGroup::kMaxEntries) {
+            grp.is_range = false;
+            bool any_supported = false;
+            bool page_ok = true;
+            for (size_t k = 0; k < local.usage_count; ++k) {
+              uint16_t up = static_cast<uint16_t>(local.usages[k] >> 16);
+              uint16_t uu = static_cast<uint16_t>(local.usages[k] & 0xffffu);
+              if (up != 0x0cu) { page_ok = false; break; }
+              grp.usages[k] = uu;
+              if (is_supported_button_usage(0x0cu, uu)) any_supported = true;
+            }
+            if (page_ok && any_supported) {
+              grp.usage_count = static_cast<uint8_t>(local.usage_count);
+              valid_map = true;
+            }
+          } else if (local.has_min && local.has_max && local.usage_max >= local.usage_min) {
+            uint16_t pmin = static_cast<uint16_t>(local.usage_min >> 16);
+            uint16_t pmax = static_cast<uint16_t>(local.usage_max >> 16);
+            uint16_t umin = static_cast<uint16_t>(local.usage_min & 0xffffu);
+            uint16_t umax = static_cast<uint16_t>(local.usage_max & 0xffffu);
+            if (pmin == 0x0cu && pmax == 0x0cu && umax >= 1u && umin <= 0x2ffu) {
+              grp.is_range = true;
+              grp.usage_min = umin;
+              grp.usage_max = umax;
+              valid_map = true;
+            }
+          }
+          if (valid_map && layout.field_count + g.report_count <= ButtonLayout::kMaxFields) {
+            uint8_t gidx = layout.array_group_count++;
+            layout.array_groups[gidx] = grp;
+            for (uint32_t i = 0; i < g.report_count; ++i) {
+              ButtonField& f = layout.fields[layout.field_count++];
+              f.report_id = g.report_id;
+              f.bit_offset = static_cast<uint16_t>(rep->total_bits + i * g.report_size);
+              f.bit_size = static_cast<uint8_t>(g.report_size);
+              f.page = 0x0cu;
+              f.usage = 0;
+              f.is_array = true;
+              f.array_group = gidx;
+              f.logical_min = lmin;
+              f.logical_max = lmax;
+            }
           }
         }
         rep->total_bits = static_cast<uint16_t>(rep->total_bits + span);
       }
-      // Every Main item clears Local item state per USB HID 1.11 section 6.2.2.8.
-      local_usage_count = 0;
-      has_min = has_max = false;
-      usage_min = usage_max = 0;
+      local.clear();
     } else {
       return false;
     }
@@ -876,6 +1167,22 @@ inline bool parse_button_descriptor(std::string_view descriptor, ButtonLayout* o
   layout.uses_report_ids = saw_any_report_id;
   *out = layout;
   return true;
+}
+
+inline void collect_array_union(const ButtonState& state, uint8_t group_count,
+                                uint16_t (&out)[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages],
+                                size_t& out_n) {
+  out_n = 0;
+  for (uint8_t g = 0; g < group_count && g < ButtonLayout::kMaxArrayGroups; ++g) {
+    for (uint8_t k = 0; k < state.array_count[g]; ++k) {
+      uint16_t u = state.array_usages[g][k];
+      bool dup = false;
+      for (size_t j = 0; j < out_n; ++j) {
+        if (out[j] == u) { dup = true; break; }
+      }
+      if (!dup && out_n < std::size(out)) out[out_n++] = u;
+    }
+  }
 }
 
 inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& state,
@@ -899,9 +1206,10 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
   uint64_t next_mask = state.pressed_mask;
   bool saw_axis = false;
   uint8_t next_axis_mask = state.axis_dir_mask;
-  bool saw_array = false;
-  uint16_t next_array[ButtonState::kMaxArrayUsages]{};
-  uint8_t next_array_count = 0;
+  bool saw_any_array = false;
+  bool group_touched[ButtonLayout::kMaxArrayGroups]{};
+  uint16_t next_group_usages[ButtonLayout::kMaxArrayGroups][ButtonState::kMaxArrayUsages]{};
+  uint8_t next_group_count[ButtonLayout::kMaxArrayGroups]{};
 
   for (uint8_t i = 0; i < layout.field_count; ++i) {
     const ButtonField& f = layout.fields[i];
@@ -975,16 +1283,20 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
       }
       continue;
     }
-    if (f.is_array) {
-      saw_array = true;
-      uint32_t raw = read_ubits(payload, payload_len, f.bit_offset, f.bit_size);
-      if (raw >= 1u && raw <= 0x2ffu && next_array_count < ButtonState::kMaxArrayUsages) {
-        uint16_t u16 = static_cast<uint16_t>(raw);
+    if (f.is_array && f.array_group < layout.array_group_count) {
+      saw_any_array = true;
+      uint8_t gidx = f.array_group;
+      group_touched[gidx] = true;
+      int32_t raw = (f.logical_min < 0)
+                        ? read_sbits(payload, payload_len, f.bit_offset, f.bit_size)
+                        : static_cast<int32_t>(read_ubits(payload, payload_len, f.bit_offset, f.bit_size));
+      uint16_t u16 = layout.array_groups[gidx].map_selector(raw);
+      if (u16 != 0u && next_group_count[gidx] < ButtonState::kMaxArrayUsages) {
         bool dup = false;
-        for (uint8_t k = 0; k < next_array_count; ++k) {
-          if (next_array[k] == u16) { dup = true; break; }
+        for (uint8_t k = 0; k < next_group_count[gidx]; ++k) {
+          if (next_group_usages[gidx][k] == u16) { dup = true; break; }
         }
-        if (!dup) next_array[next_array_count++] = u16;
+        if (!dup) next_group_usages[gidx][next_group_count[gidx]++] = u16;
       }
       continue;
     }
@@ -1017,25 +1329,33 @@ inline bool decode_button_report_ex(const ButtonLayout& layout, ButtonState& sta
     }
     state.axis_dir_mask = next_axis_mask;
   }
-  if (saw_array) {
-    for (uint8_t old_i = 0; old_i < state.array_count; ++old_i) {
-      uint16_t u = state.array_usages[old_i];
+  if (saw_any_array) {
+    uint16_t old_union[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages]{};
+    uint16_t new_union[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages]{};
+    size_t old_n = 0, new_n = 0;
+    collect_array_union(state, layout.array_group_count, old_union, old_n);
+    for (uint8_t g = 0; g < layout.array_group_count; ++g) {
+      if (!group_touched[g]) continue;
+      state.array_count[g] = next_group_count[g];
+      for (uint8_t k = 0; k < next_group_count[g]; ++k) {
+        state.array_usages[g][k] = next_group_usages[g][k];
+      }
+    }
+    collect_array_union(state, layout.array_group_count, new_union, new_n);
+    for (size_t i = 0; i < old_n; ++i) {
       bool still = false;
-      for (uint8_t k = 0; k < next_array_count; ++k) {
-        if (next_array[k] == u) { still = true; break; }
+      for (size_t j = 0; j < new_n; ++j) {
+        if (new_union[j] == old_union[i]) { still = true; break; }
       }
-      if (!still && out_count < 32u) out[out_count++] = {0x0cu, u, false};
+      if (!still && out_count < 32u) out[out_count++] = {0x0cu, old_union[i], false};
     }
-    for (uint8_t new_i = 0; new_i < next_array_count; ++new_i) {
-      uint16_t u = next_array[new_i];
+    for (size_t i = 0; i < new_n; ++i) {
       bool existed = false;
-      for (uint8_t k = 0; k < state.array_count; ++k) {
-        if (state.array_usages[k] == u) { existed = true; break; }
+      for (size_t j = 0; j < old_n; ++j) {
+        if (old_union[j] == new_union[i]) { existed = true; break; }
       }
-      if (!existed && out_count < 32u) out[out_count++] = {0x0cu, u, true};
+      if (!existed && out_count < 32u) out[out_count++] = {0x0cu, new_union[i], true};
     }
-    state.array_count = next_array_count;
-    for (uint8_t k = 0; k < next_array_count; ++k) state.array_usages[k] = next_array[k];
   }
   state.pressed_mask = next_mask;
   return true;
@@ -1075,10 +1395,13 @@ inline void release_all_buttons(const ButtonLayout& layout, ButtonState& state,
       out[out_count++] = {0x01u, kHatUsages[d], false};
     }
   }
-  for (uint8_t k = 0; k < state.array_count && out_count < 32u; ++k) {
-    out[out_count++] = {0x0cu, state.array_usages[k], false};
+  uint16_t arr_union[ButtonLayout::kMaxArrayGroups * ButtonState::kMaxArrayUsages]{};
+  size_t arr_n = 0;
+  collect_array_union(state, layout.array_group_count, arr_union, arr_n);
+  for (size_t k = 0; k < arr_n && out_count < 32u; ++k) {
+    out[out_count++] = {0x0cu, arr_union[k], false};
   }
-  state.array_count = 0;
+  for (size_t g = 0; g < ButtonLayout::kMaxArrayGroups; ++g) state.array_count[g] = 0;
 }
 
 }  // namespace idroid::carplay

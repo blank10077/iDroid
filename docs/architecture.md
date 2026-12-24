@@ -263,12 +263,18 @@ benchmarking, and [docs/gpu/README.md](gpu/README.md) for driver workaround deep
   Each service has one event queue owner. Matching iterators retain the generation
   of each device so a delayed termination still identifies the departing device.
   Detaching discards undelivered input and releases controls already sent to the reader.
-- **CarPlay touch input.** On an iPhone guest, `airplayd` can register one AirPlay
-  touchscreen through `IOHIDResource`. A separate digitizer in `backboardd` publishes
-  the receiver's `displayUUID` and keeps its contacts apart from the built-in panel.
-  The supported layout is the two-contact, 12-byte report in
-  [carplay_touch.h](../kernel/carplay_touch.h). Reconnecting invalidates the old
-  producer. A late report or close cannot affect the new session. The
+- **CarPlay touch and control input.** On an iPhone guest, `airplayd` can register
+  an AirPlay touchscreen and one or more physical control devices (steering-wheel
+  buttons, telephony keys, D-Pads, hat switches, joystick axes, Consumer Control
+  arrays, and rotary dials/wheels) through `IOHIDResource`. Separate digitizer and
+  control services in `backboardd` publish the receiver's `displayUUID` and keep
+  their input apart from the built-in panel. Both the 109-byte two-contact
+  reference layout and general USB HID 1.11 single-touch, parallel multi-touch
+  (up to five contacts), and serial/split-frame contact-ID layouts are decoded in
+  [carplay_touch.h](../kernel/carplay_touch.h) into full five-contact snapshots.
+  Control events buffer through `backboardd`'s HID queue across discovery and
+  reader stalls, and reconnecting or exiting invalidates the old producer so a
+  late report or close cannot affect the new session. The
   [wireless display](#wireless-carplay-display) has a separate boot option.
 - **External keyboards.** Only connected keyboards publish HID services. The panel sends
   all eight slots on connection, including empty slots for devices unplugged during boot.

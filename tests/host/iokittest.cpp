@@ -1122,6 +1122,202 @@ static void test_interrupted_carplay_detach() {
   shm::free(s);
 }
 
+// Mirror interrupted detach for controls-only sessions: if the producer dies
+// after clearing controls.source/owner_gen/refs/events but before wake(), the
+// reaper still sees producer_pid and wakes the waiting reader.
+static void test_interrupted_carplay_controls_detach() {
+  struct Shared {
+    shm::Lock lock;
+    carplay::ControlQueue queue;
+    std::atomic<uint32_t> ready, changed;
+  };
+  auto* s = shm::make<Shared>();
+  const int32_t owner = proc::self_pid();
+  const int gen = s->queue.attach(owner);
+  s->queue.publish();
+  pid_t child = fork();
+  if (child < 0) { expect("fork controls producer", 0, 1); return; }
+  if (child == 0) {
+    shm::reset_after_fork();
+    if (!shm::wait(&s->ready, 0, 5'000'000'000)) _exit(1);
+    shm::Hold hold(s->lock);
+    s->queue.detach(gen, [] { _exit(43); });
+    _exit(2);
+  }
+  bool notified = false;
+  std::thread reader([&] {
+    shm::wake_all(&s->ready);
+    while (!s->changed.load())
+      if (!shm::wait(&s->changed, 0, 5'000'000'000)) return;
+    notified = !s->queue.source && !s->queue.owner_gen;
+  });
+  int status;
+  expect("controls producer stopped at wake", waitpid(child, &status, 0) == child &&
+         WIFEXITED(status) && WEXITSTATUS(status) == 43, 1);
+  {
+    shm::Hold hold(s->lock);
+    auto wake = [&] { shm::wake_all(&s->changed); };
+    expect("controls source cleared before interruption", s->queue.source == 0 && s->queue.owner_gen == 0, 1);
+    expect("unrelated reap leaves controls wake pending", s->queue.release_process(owner + 1, wake), 0);
+    expect("reaper completes interrupted controls detach", s->queue.release_process(owner, wake), 1);
+    expect("second controls reap has no work", s->queue.release_process(owner, wake), 0);
+  }
+  reader.join();
+  expect("live controls reader receives detach", notified && s->changed.load() == 1, 1);
+  shm::free(s);
+}
+
+// End-to-end CarPlay physical controls tests:
+// 1. Stale display UUID from a disconnected touchscreen is never inherited.
+// 2. Atomic full-ring rejection preserves button state so retrying delivers all edges.
+// 3. Reports sent during discovery (before backboardd opens CarPlayControls) buffer
+//    through the HID delivery queue and arrive in order once the reader opens.
+static void test_carplay_controls() {
+  constexpr int32_t no_space = static_cast<int32_t>(0xe00002db);
+  constexpr int32_t no_device = static_cast<int32_t>(0xe00002c0);
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>");
+  auto node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+  expect("find IOHIDResource for controls", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  auto open_res = [&] { return ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0)); };
+
+  // Two-button Consumer (Play/Pause 0xCD, Siri 0xCF) + 6 pad bits + signed 8-bit Wheel (0x38).
+  static constexpr uint8_t ctrl_desc[] = {
+      0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01,
+      0x09, 0xcd, 0x09, 0xcf, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x02, 0x81, 0x02,
+      0x75, 0x06, 0x95, 0x01, 0x81, 0x03,
+      0x05, 0x01, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06,
+      0xc0,
+  };
+  constexpr char finger[] = "\x05\x0d\x09\x22\xa1\x02\x09\x38\x75\x08\x95\x01\x81\x02"
+                            "\x15\x00\x25\x01\x09\x33\x75\x01\x95\x01\x81\x02\x95\x07\x81\x03"
+                            "\x05\x01\x26\x80\x07\x09\x30\x75\x10\x95\x01\x81\x02\x26\x38\x04\x09\x31\x81\x02\xc0";
+  std::string touch_desc = "\x05\x0d\x09\x04\xa1\x01";
+  for (int i = 0; i < 2; ++i) touch_desc.append(finger, sizeof finger - 1);
+  touch_desc += '\xc0';
+
+  auto create_hid = [&](uint64_t conn, const std::string& desc, const char* uuid) {
+    std::string props;
+    put32(props, 0xd3);
+    std::vector<std::pair<std::string, Val>> dict = {
+        {"Transport", Val("AirPlay")},
+        {"isCarPlayDevice", Val(true)},
+        {"ReportDescriptor", Val::data(desc)},
+    };
+    if (uuid) dict.emplace_back("displayUUID", Val(uuid));
+    encode(Val::dictOf(std::move(dict)), true, props);
+    return call_method(conn, 0, {0}, props.data(), props.size(), 0).ret;
+  };
+  auto send_ctrl = [](uint64_t conn, uint8_t bits, int8_t wheel) {
+    uint8_t pkt[2] = {bits, static_cast<uint8_t>(wheel)};
+    return call_method(conn, 2, {0}, pkt, sizeof pkt, 0).ret;
+  };
+
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+
+  // 1. Register touchscreen A, then close it; a subsequent controls device without
+  //    displayUUID must NOT inherit display A's stale UUID.
+  auto touch_a = open_res();
+  auto ctrl_b = open_res();
+  expect("create touch A", create_hid(touch_a, touch_desc, "aaaaaaaa-bbbb-4000-8000-0123456789ab"), 0);
+  expect("terminate touch A", call_method(touch_a, 1, {}, nullptr, 0, 0).ret, 0);
+  expect("create controls B without UUID",
+         create_hid(ctrl_b, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), nullptr), 0);
+  {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, ctrl_match, stale_match;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(ctrl_match, "<dict><key>Product</key><string>CarPlay Controls</string></dict>");
+      putCStr(stale_match, "<dict><key>displayUUID</key><string>aaaaaaaa-bbbb-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_match) == ~0ull) usleep(1000);
+      if (ask_port(2873, mig::Kobj::kIoMain, 0, stale_match) != ~0ull) _exit(3);
+      _exit(0);
+    }
+    int status = 0;
+    expect("controls after closed touch does not inherit stale displayUUID",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+
+  // 2. Fill the shared ControlQueue (64 slots) with 63 wheel ticks while no reader is running,
+  //    then send a 2-button press; it must fail with kIOReturnNoSpace without mutating state.
+  for (int i = 0; i < 63; ++i) expect("fill control ring", send_ctrl(ctrl_b, 0, 1), 0);
+  expect("full control ring rejects 2-key batch atomically", send_ctrl(ctrl_b, 0x03, 0), no_space);
+  // State was not mutated: sending neutral emits 0 edges (succeeds) and a 1-key press still fires.
+  expect("unchanged state after no_space emits no release", send_ctrl(ctrl_b, 0x00, 0), 0);
+  expect("single key still transitions after rejected batch", send_ctrl(ctrl_b, 0x01, 0), 0);
+
+  // Close ctrl_b, create fresh ctrl_c, send press+release+wheel BEFORE reader opens queue,
+  // and verify all three events arrive cleanly after open_hid_queue + 2818.
+  expect("terminate ctrl B", call_method(ctrl_b, 1, {}, nullptr, 0, 0).ret, 0);
+  expect("terminated ctrl cannot RegisterService", call_method(ctrl_b, 4, {}, nullptr, 0, 0).ret, no_device);
+  expect("terminated ctrl cannot send", send_ctrl(ctrl_b, 0x01, 0), no_device);
+
+  auto ctrl_c = open_res();
+  expect("create ctrl C",
+         create_hid(ctrl_c, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc),
+                    "bbbbbbbb-cccc-4000-8000-0123456789ab"), 0);
+  expect("ctrl C RegisterService ok", call_method(ctrl_c, 4, {}, nullptr, 0, 0).ret, 0);
+  // Press Play/Pause + Siri (2 keys) + wheel=+2, then release both keys before any reader exists.
+  expect("send pre-discovery press+wheel", send_ctrl(ctrl_c, 0x03, 2), 0);
+  expect("send pre-discovery release", send_ctrl(ctrl_c, 0x00, 0), 0);
+  {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, ctrl_match;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(ctrl_match, "<dict><key>displayUUID</key><string>bbbbbbbb-cccc-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_match) == ~0ull) usleep(1000);
+      const uint64_t ctrl_obj = ipc::g_last_io_object;
+      // Let deliver_buttons drain the shared ring into g_car_controls_pending before opening queue.
+      usleep(20000);
+      uint64_t qconn = 0;
+      const uint32_t* q = open_hid_queue(ctrl_obj, qconn);
+      if (!q || hid_request(2818, mig::Kobj::kIoConnect, qconn).ret) _exit(3);
+      int scrolls = 0, downs = 0, ups = 0;
+      for (int wait = 0; wait < 200 && (scrolls < 1 || downs < 2 || ups < 2); ++wait) {
+        uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+        scrolls = downs = ups = 0;
+        while (at < end) {
+          const uint32_t* e = q + 3 + at / 4;
+          uint32_t sz = e[0];
+          uint32_t type = e[9];
+          if (type == 6) ++scrolls;
+          else if (type == 3) {
+            if (e[13]) ++downs;
+            else ++ups;
+          }
+          at += 4 + sz;
+        }
+        if (scrolls < 1 || downs < 2 || ups < 2) usleep(5000);
+      }
+      _exit((scrolls == 1 && downs == 2 && ups == 2) ? 0 : 4);
+    }
+    int status = 0;
+    expect("pre-discovery CarPlay controls buffer and deliver on open",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+  expect("close ctrl C", hid_request(2816, mig::Kobj::kIoConnect, ctrl_c).ret, 0);
+  expect("close touch A", hid_request(2816, mig::Kobj::kIoConnect, touch_a).ret, 0);
+  expect("close ctrl B", hid_request(2816, mig::Kobj::kIoConnect, ctrl_b).ret, 0);
+  g_exe_path[0] = 0;
+}
+
 static void test_scaler_host_fallbacks() {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
   constexpr uint32_t event = 0x3001;
@@ -2724,6 +2920,8 @@ int main() {
   test_touch_startup();
   test_carplay_touch();
   test_interrupted_carplay_detach();
+  test_interrupted_carplay_controls_detach();
+  test_carplay_controls();
   test_keystore();
   test_user_volume();
   test_apfs_space_info();
