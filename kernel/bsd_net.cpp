@@ -2490,7 +2490,8 @@ int carplay_host_ifindex(uint32_t local_ip) {
   return best;
 }
 
-int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
+int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control,
+                 bool force_carplay = false, int matched_ifindex = 0) {
   const int display = carplay_host_ifindex(link.local);
   in_pktinfo info{};
   cmsghdr* selected = nullptr;
@@ -2501,14 +2502,19 @@ int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
     if (c->cmsg_level != IPPROTO_IP || c->cmsg_type != kLinuxIpPktInfo) continue;
     if (c->cmsg_len != CMSG_LEN(sizeof info)) return d::EINVAL_;
     // control_to_host already translated the interface. A datagram for
-    // another link (including lo0) need not have a usable display route.
+    // another link (including lo0) need not have a usable display route,
+    // unless try_send_carplay_mdns already classified it as CarPlay before
+    // auxiliary setup.
     memcpy(&info, CMSG_DATA(c), sizeof info);
-    if (info.ipi_ifindex && info.ipi_ifindex != display) return 0;
-    if (!info.ipi_ifindex && info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)
-      return 0;
+    if (!force_carplay) {
+      if (info.ipi_ifindex && info.ipi_ifindex != display) return 0;
+      if (!info.ipi_ifindex && info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)
+        return 0;
+    }
     selected = c;
   }
-  if (display <= 1 || wifi::carplay_link() != link) return d::err(ENETUNREACH);
+  if (display <= 1 || (matched_ifindex && display != matched_ifindex) || wifi::carplay_link() != link)
+    return d::err(ENETUNREACH);
   info.ipi_ifindex = display;
   info.ipi_spec_dst.s_addr = link.local;
   if (selected) {
@@ -2594,6 +2600,7 @@ CarPlayMdnsOutcome try_send_carplay_mdns(const Address& dst, std::vector<uint8_t
   if (!is_mcast && !is_ucast) return CarPlayMdnsOutcome::kNotMdns;
 
   const int display = carplay_host_ifindex(link.local);
+  int matched_ifindex = 0;
 
   // Respect explicit non-CarPlay interface/source selection (e.g. lo0).
   if (!control.empty()) {
@@ -2616,15 +2623,16 @@ CarPlayMdnsOutcome try_send_carplay_mdns(const Address& dst, std::vector<uint8_t
         *out_err = 0;
         return CarPlayMdnsOutcome::kFallbackReady;
       }
+      if (info.ipi_ifindex) matched_ifindex = info.ipi_ifindex;
     }
   }
 
-  // Carry the originally selected CarPlayLink through responder-socket fallback
-  // via carplay_mdns() so a missing/rotated session always fails with ENETUNREACH
-  // instead of re-querying wifi::carplay_link() and leaking onto Android's
-  // default network or a replacement session.
+  // Carry the originally selected CarPlayLink and matched interface through
+  // responder-socket fallback via carplay_mdns() so a vanished/rotated session
+  // or an interface that loses its CarPlay address always fails with ENETUNREACH
+  // instead of treating the previously matched interface as unrelated.
   auto fallback_responder = [&]() -> CarPlayMdnsOutcome {
-    *out_err = carplay_mdns(link, control);
+    *out_err = carplay_mdns(link, control, /*force_carplay=*/true, matched_ifindex);
     return CarPlayMdnsOutcome::kFallbackReady;
   };
 

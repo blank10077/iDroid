@@ -53,6 +53,51 @@
 #include "../../kernel/vm.h"
 #include "../../kernel/wifi.h"
 
+static std::atomic<bool> intercept_aux_mdns_send{false};
+static std::atomic<int> aux_mdns_intercepted{0};
+static std::atomic<uint32_t> hidden_ifaddr_ip{0};
+
+extern "C" ssize_t __real_sendmsg(int, const struct msghdr*, int);
+extern "C" ssize_t __wrap_sendmsg(int fd, const struct msghdr* msg, int flags) {
+  if (intercept_aux_mdns_send.load(std::memory_order_acquire) && msg) {
+    sockaddr_storage ss{};
+    socklen_t slen = sizeof ss;
+    bool is_mdns_mcast = false;
+    if (msg->msg_name && msg->msg_namelen >= sizeof(sockaddr_in)) {
+      const auto* in = reinterpret_cast<const sockaddr_in*>(msg->msg_name);
+      is_mdns_mcast = (in->sin_family == AF_INET && in->sin_port == htons(5353) &&
+                       in->sin_addr.s_addr == htonl(0xe00000fb));
+    } else if (!msg->msg_name && getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0 &&
+               ss.ss_family == AF_INET) {
+      const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
+      is_mdns_mcast = (in->sin_port == htons(5353) && in->sin_addr.s_addr == htonl(0xe00000fb));
+    }
+    if (is_mdns_mcast) {
+      aux_mdns_intercepted.fetch_add(1, std::memory_order_acq_rel);
+      ssize_t total = 0;
+      for (size_t i = 0; i < static_cast<size_t>(msg->msg_iovlen); ++i)
+        total += static_cast<ssize_t>(msg->msg_iov[i].iov_len);
+      return total;
+    }
+  }
+  return __real_sendmsg(fd, msg, flags);
+}
+
+extern "C" int __real_getifaddrs(struct ifaddrs**);
+extern "C" int __wrap_getifaddrs(struct ifaddrs** ifap) {
+  int r = __real_getifaddrs(ifap);
+  const uint32_t hide = hidden_ifaddr_ip.load(std::memory_order_acquire);
+  if (r == 0 && ifap && *ifap && hide != 0) {
+    for (ifaddrs* it = *ifap; it; it = it->ifa_next) {
+      if (it->ifa_addr && it->ifa_addr->sa_family == AF_INET &&
+          reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == hide) {
+        it->ifa_flags &= ~IFF_UP;
+      }
+    }
+  }
+  return r;
+}
+
 static std::string test_root = "/";
 static uint32_t route_addr;  // the IPv4 source address, 0 when there is no route
 static int route_source = -1;
@@ -484,7 +529,7 @@ static void carplay_callbacks() {
   // Auxiliary CarPlay mDNS sender: refuse ephemeral-port fallback when UDP 5353 is busy,
   // bind UDP 5353 when free (works under both low and high RLIMIT_NOFILE), and explicitly
   // close the cached fd on both guest Exec and Spawn->Exec.
-  uint32_t real_ip = 0, real_mask = htonl(0xffffff00);
+  uint32_t real_ip = 0, real_mask = htonl(0xffffff00), real_ifindex = 0;
   ifaddrs* ifs = nullptr;
   if (getifaddrs(&ifs) == 0 && ifs) {
     for (ifaddrs* it = ifs; it; it = it->ifa_next) {
@@ -492,7 +537,10 @@ static void carplay_callbacks() {
           (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
         continue;
       if (it->ifa_addr->sa_family == AF_INET) {
+        uint32_t idx = if_nametoindex(it->ifa_name);
+        if (idx <= 1) continue;
         real_ip = reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr;
+        real_ifindex = idx;
         if (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET)
           real_mask = reinterpret_cast<sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr;
         break;
@@ -500,7 +548,9 @@ static void carplay_callbacks() {
     }
     freeifaddrs(ifs);
   }
-  if (real_ip != 0) {
+  if (real_ip != 0 && real_ifindex > 1) {
+    intercept_aux_mdns_send.store(true, std::memory_order_release);
+    aux_mdns_intercepted.store(0, std::memory_order_release);
     rlimit rl{};
     int scan_cap = (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 2100)
                        ? static_cast<int>(rl.rlim_cur)
@@ -525,7 +575,61 @@ static void carplay_callbacks() {
     wifi::bind_result = wifi::BindResult::kConfirmed;
     int m = open(SOCK_DGRAM);
     darwin_in(kAddr, htons(5353), htonl(0xe00000fb));
+
+    // Verify responder-socket fallback preserves the selected CarPlayLink and matched
+    // interface even when UDP 5353 is busy on the host: a vanished/rotated session or
+    // an interface that loses its CarPlay address during auxiliary setup must fail
+    // with ENETUNREACH instead of falling back onto Android's default route or
+    // treating the previously matched interface as unrelated.
+    {
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 6};
+      wifi::bind_result = wifi::BindResult::kConfirmed;
+      wifi::on_bind_hook = [] { wifi::active = {}; };
+      auto gone_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      wifi::on_bind_hook = nullptr;
+      check("mDNS fallback rejects vanished CarPlay session with ENETUNREACH",
+            gone_during_fallback.err == unreachable);
+
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 7};
+      wifi::on_bind_hook = [] { ++wifi::active.epoch; };
+      auto rotated_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      wifi::on_bind_hook = nullptr;
+      check("mDNS fallback rejects rotated CarPlay session with ENETUNREACH",
+            rotated_during_fallback.err == unreachable);
+
+      struct Header {
+        uint64_t name;
+        uint32_t name_len, pad0;
+        iovec* iov;
+        int32_t count, pad1;
+        uint64_t control;
+        uint32_t control_len, flags;
+      };
+      auto send_m_pktinfo = [&](uint32_t guest_if, uint32_t src) {
+        const uint32_t pkt[] = {24, IPPROTO_IP, 26 /* Darwin IP_PKTINFO */, guest_if, src, 0};
+        memcpy(gmem + kData + 16, pkt, sizeof pkt);
+        *P<iovec>(kPeer) = {gmem + kData, 1};
+        *P<Header>(kLen) = {G(kAddr), 16, 0, P<iovec>(kPeer), 1, 0, G(kData + 16), sizeof pkt, 0};
+        return call(B_sendmsg, {uint64_t(m), G(kLen), 0});
+      };
+      const uint32_t real_guest_if = trap::net_host_ifindex_to_guest(real_ifindex);
+      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 9};
+      wifi::bind_result = wifi::BindResult::kNotSent;
+      static uint32_t hide_target = 0;
+      hide_target = real_ip;
+      wifi::on_bind_hook = [] { hidden_ifaddr_ip.store(hide_target, std::memory_order_release); };
+      const int sent_before = aux_mdns_intercepted.load(std::memory_order_acquire);
+      auto lost_addr = send_m_pktinfo(real_guest_if, 0);
+      wifi::on_bind_hook = nullptr;
+      hidden_ifaddr_ip.store(0, std::memory_order_release);
+      wifi::bind_result = wifi::BindResult::kConfirmed;
+      check("sendmsg with matched CarPlay IP_PKTINFO rejects fallback when interface loses address",
+            lost_addr.err == unreachable &&
+            aux_mdns_intercepted.load(std::memory_order_acquire) == sent_before);
+    }
+
     // Hold UDP 5353 exclusively (without SO_REUSEPORT) so bind(5353) must fail.
+    wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 5};
     int blocker = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     sockaddr_in baddr{};
     baddr.sin_family = AF_INET;
@@ -551,22 +655,6 @@ static void carplay_callbacks() {
       trap::necp_reset(trap::NecpReset::Exec);
       check("guest Exec explicitly closes cached mDNS auxiliary fd",
             aux_fd >= 0 && fcntl(aux_fd, F_GETFD) < 0 && errno == EBADF);
-      // Verify responder-socket fallback preserves the selected CarPlayLink and rejects
-      // a missing or rotated session with ENETUNREACH instead of falling back onto default route.
-      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 6};
-      wifi::bind_result = wifi::BindResult::kConfirmed;
-      wifi::on_bind_hook = [] { wifi::active = {}; };
-      auto gone_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
-      wifi::on_bind_hook = nullptr;
-      check("mDNS fallback rejects vanished CarPlay session with ENETUNREACH",
-            gone_during_fallback.err == unreachable);
-
-      wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 7};
-      wifi::on_bind_hook = [] { ++wifi::active.epoch; };
-      auto rotated_during_fallback = call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
-      wifi::on_bind_hook = nullptr;
-      check("mDNS fallback rejects rotated CarPlay session with ENETUNREACH",
-            rotated_during_fallback.err == unreachable);
 
       // Verify NecpReset::Spawn immediately closes an inherited auxiliary fd BEFORE Exec,
       // including when another parent thread holds an in-flight shared_ptr reference across fork.
@@ -624,8 +712,11 @@ static void carplay_callbacks() {
         close(go_pipe[0]);
         close(go_pipe[1]);
       }
+      check("mDNS auxiliary sends intercepted locally without host multicast egress",
+            aux_mdns_intercepted.load(std::memory_order_acquire) >= 3);
       trap::necp_reset(trap::NecpReset::Exec);
     }
+    intercept_aux_mdns_send.store(false, std::memory_order_release);
     if (blocker >= 0) close(blocker);
     close_socket(m);
   }
