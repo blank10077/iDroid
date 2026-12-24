@@ -504,6 +504,48 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         serial.serialOnly();
         serial.accessoryStream();
         new BluetoothSinkTest(true, false).initiate();
+        new BluetoothSinkTest(true, false).carPlayDisconnectRace();
         System.out.println("BluetoothSinkTest: ok");
+    }
+
+    private void carPlayDisconnectRace() throws IOException {
+        sink.startCarPlayClient();
+        expect(1, 2,1,4,0, 1,0,68,0);
+        accept(1, 68, 128);
+        reply(384); // SDP query
+        byte[] record = bytes(0x36,0,41, 0x35,39,
+                9,0,1,0x35,17,0x1c, 0,0,0,0,0xde,0xca,0xfa,0xde,0xde,0xca,0xde,0xaf,0xde,0xca,0xca,0xfe,
+                9,0,4,0x35,12, 0x35,3,0x19,1,0, 0x35,5,0x19,0,3,8,14);
+        sink.receive(packet(68, fragment(1, record, 0)));
+        expect(1, 6,3,4,0, 128,1,68,0);
+        expect(1, 2,4,4,0, 3,0,67,0);
+        send(1, 7,3,4,0, 128,1,68,0);
+        accept(4, 67, 129);
+        expect(385, 3,0x3f,1,0x1c);
+        send(67, 3,0x73,1,0xd7);
+        expect(385, 3,0xef,21, 0x83,17,28,0xf0,7,0,200,0,0,7, 0x70);
+        send(67, 1,0xef,21, 0x81,17,28,0xe0,7,0,200,0,0,0, 0xaa);
+        expect(385, 0x73,0x3f,1,0x28);
+        send(67, 0x73,0x73,1,0xe3);
+        expect(385, 3,0xef,9, 0xe3,5,0x73,0x8d, 0x70);
+        // RFCOMM 1.2 allows a 5-byte MSC carrying the optional break signal octet.
+        send(67, 1,0xef,11, 0xe3,7,0x73,0x8d,0x01, 0xaa);
+        expect(385, 3,0xef,11, 0xe1,7,0x73,0x8d,0x01, 0x70);
+        // Peer drops RFCOMM -> we emit DISC(28).
+        toGuest.disconnected();
+        expect(385, 0x73,0x53,1,0xc9);
+        check(closes == 1);
+        // In-flight MSC command (4- and 5-byte), late MSC response, and delayed UA frames
+        // arriving during teardown must be absorbed cleanly without throwing IOException.
+        send(67, 1,0xef,9, 0xe3,5,0x73,0x8d, 0xaa);
+        expect(385, 3,0xef,9, 0xe1,5,0x73,0x8d, 0x70);
+        send(67, 1,0xef,11, 0xe3,7,0x73,0x8d,0x01, 0xaa);
+        expect(385, 3,0xef,11, 0xe1,7,0x73,0x8d,0x01, 0x70);
+        send(67, 1,0xef,9, 0xe1,5,0x73,0x8d, 0xaa);
+        send(67, 3,0x73,1,0xd7);
+        send(67, 0x73,0x73,1,0xe3);
+        send(67, 1,0x53,1,0x9c);
+        expect(385, 1,0x73,1,0xb6);
+        check(replies.isEmpty());
     }
 }
