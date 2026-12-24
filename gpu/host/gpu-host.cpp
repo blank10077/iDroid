@@ -408,13 +408,30 @@ class Host {
   int placement_fd() const { return placement_fd_; }
   void refresh_placement() {
     uint64_t requests;
-    if (read(placement_fd_, &requests, sizeof requests) == sizeof requests) apply_placement();
+    if (read(placement_fd_, &requests, sizeof requests) != sizeof requests) return;
+    if (touch_boost_pending_.exchange(false, std::memory_order_acq_rel) && g_frame_hint)
+      frame_hint_.boost();
+    if (placement_pending_.exchange(false, std::memory_order_acq_rel)) apply_placement();
   }
   void apply_placement() {
     perf_.apply_placement(g_frame_hint && placement_fd_ >= 0 ? &frame_hint_ : nullptr);
   }
   // Sets how long a present waits for its picture before the frame is left to the caller.
   void set_present_drawn_ms(int ms) { present_drawn_ms_ = ms; }
+
+  // Called from display-link on kDisplayTouchBoost: never take FrameHint::lock_ or run
+  // synchronous Binder IPC on the display-link release/on-glass thread. Wake the listener loop
+  // via placement_fd_ so FrameHint::boost() runs off the display-link path.
+  void touch_boost() {
+    if (!g_frame_hint) return;
+    if (placement_fd_ < 0) {
+      frame_hint_.boost();
+      return;
+    }
+    touch_boost_pending_.store(true, std::memory_order_release);
+    const uint64_t request = 1;
+    (void)write(placement_fd_, &request, sizeof request);
+  }
 
   bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
     display_out_ = display;
@@ -427,6 +444,7 @@ class Host {
           [](void* ctx, uint64_t name) {
             return static_cast<Host*>(ctx)->display_event_admit(name);
           });
+      display_out_->set_touch_boost([](void* ctx) { static_cast<Host*>(ctx)->touch_boost(); }, this);
     }
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
@@ -3975,6 +3993,7 @@ class Host {
       if (placement_fd_ < 0) {
         apply_placement();
       } else {
+        placement_pending_.store(true, std::memory_order_release);
         const uint64_t request = 1;
         // Best effort. A full eventfd already has a request pending.
         (void)write(placement_fd_, &request, sizeof request);
@@ -4219,6 +4238,8 @@ class Host {
   std::unordered_map<SizeDescKey, RgfxSizeAndAlign, SizeDescHash> size_cache_cur_, size_cache_prev_;
   GpuPerf perf_{say};
   const int placement_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  std::atomic<bool> placement_pending_{false};
+  std::atomic<bool> touch_boost_pending_{false};
   PeerWatcher peers_;
 };
 

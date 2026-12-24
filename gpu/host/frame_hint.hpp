@@ -379,6 +379,29 @@ class FrameHint {
     note(now, actual_ns, drawn);
   }
 
+  // Immediate touch-down wake hint: asks Android PowerHAL for headroom ahead of the first frame
+  // after idle so cold drags do not miss their 120 Hz budget. Throttled to 100 ms.
+  void boost() {
+    std::lock_guard<std::mutex> hold(lock_);
+    if (unsupported_ || (!session_ && !guest_session_)) return;
+    const int64_t now = seams_.now();
+    if (last_boost_at_ >= 0 && now - last_boost_at_ < kTouchBoostThrottleNs) return;
+    last_boost_at_ = now;
+    const int64_t base_target =
+        target_ns_ > 0 ? target_ns_ : (guest_target_ns_ > 0 ? guest_target_ns_ : kSecondNs / 60);
+    const int64_t wake_work_ns = std::max<int64_t>((base_target * 3) / 2, 1);
+    if (session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(session_, true, true, "idroid-touch");
+      seams_.report(session_, wake_work_ns);
+    }
+    if (guest_session_) {
+      if (seams_.notify_workload_increase)
+        seams_.notify_workload_increase(guest_session_, true, false, "idroid-touch");
+      seams_.report(guest_session_, wake_work_ns);
+    }
+  }
+
   // A thread of iOS's that carries the frame (kFrameThread), `compositor` where it is the one
   // that gives the compositor's swaps: it joins the guest's session at the next frame reported.
   // Named threads are kept for as long as they stand, kMaxGuests of them at most: past that the
@@ -421,6 +444,7 @@ class FrameHint {
   static constexpr int64_t kSecondNs = 1000000000;
   static constexpr int64_t kThreadRefreshNs = 2 * kSecondNs;
   static constexpr int64_t kIdleGapNs = 250000000;
+  static constexpr int64_t kTouchBoostThrottleNs = 100000000;
   static constexpr size_t kTimes = 256;  // the frames of a second the summary's median is of
   // The most ids a session is ever handed (see the header): below MediaTek's `>= 32` check and
   // within the 128-byte (32-id) vendor field.
@@ -1104,6 +1128,7 @@ class FrameHint {
   int64_t pending_at_ = -1;
   int64_t threads_at_ = -1;     // when they were last read
   int64_t last_report_at_ = -1;
+  int64_t last_boost_at_ = -1;
   int64_t sparse_since_ = -1;
   int64_t initial_target_ns_ = 0;
   int64_t target_ns_ = 0;

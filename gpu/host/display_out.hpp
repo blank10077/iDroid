@@ -83,6 +83,12 @@ class DisplayOut {
     pace_.set_release_callback(fn, ctx, admit);
   }
 
+  void set_touch_boost(void (*cb)(void*), void* ctx) {
+    std::lock_guard<std::mutex> hold(lock_);
+    touch_boost_cb_ = cb;
+    touch_boost_ctx_ = ctx;
+  }
+
   // Schedules a swap surface release on the physical display's live period when
   // Android caps it below the guest's nominal rate. Returns true if deferred;
   // returns false when the caller should signal immediately (native refresh,
@@ -558,59 +564,67 @@ class DisplayOut {
           if (n > 0) say_("the display: incomplete release packet");
           break;
         }
-        std::lock_guard<std::mutex> hold(lock_);
-        if (released) {
-          auto it = held_.find(p.a);
-          if (it != held_.end()) {
-            AImage_deleteAsync(it->second, fence);
-            fence = -1;
-            held_.erase(it);
-            image_released_.notify_one();
-            ++released_;
+        void (*boost_cb)(void*) = nullptr;
+        void* boost_ctx = nullptr;
+        {
+          std::lock_guard<std::mutex> hold(lock_);
+          if (released) {
+            auto it = held_.find(p.a);
+            if (it != held_.end()) {
+              AImage_deleteAsync(it->second, fence);
+              fence = -1;
+              held_.erase(it);
+              image_released_.notify_one();
+              ++released_;
+            }
+          } else if (p.magic == kDisplayTouchBoost) {
+            boost_cb = touch_boost_cb_;
+            boost_ctx = touch_boost_ctx_;
+          } else if (p.magic == kDisplaySlack) {
+            budget_seq_ = p.a;
+            ready_age_ = p.d;
+            budget_ = static_cast<uint64_t>(p.c) << 32 | p.b;
+          } else if (p.magic == kDisplayOnGlass) {
+            const uint64_t budget = p.a == budget_seq_ ? budget_ : 0;
+            const uint64_t ready_age = p.a == budget_seq_ ? ready_age_ : 0;
+            ready_age_ = 0;
+            budget_ = 0;
+            // The frame's swap, with the time where it is the swap's (swap_images.hpp).
+            bool timed = false;
+            uint64_t sent = 0;
+            if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed, &sent)) {
+              const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
+              const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
+              const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
+              if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
+              else shown_locked({swap, 0, 0});
+            }
+          } else if (p.magic == kDisplayShowing) {
+            // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
+            const bool compatible = p.c == kDisplayVersion;
+            const bool showing = compatible && p.a != 0;
+            if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
+            // Losing the layer does not release submitted images. The app can still acknowledge them.
+            release_fences_ = compatible && p.b != 0;
+            tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
+            paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
+            // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
+            if (showing && !showing_) reset_counts_locked(0);
+            showing_ = showing;
+            hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
+            sync_gate_locked();
+          } else if (p.magic == kDisplayRefresh) {
+            int64_t period_ns = 0;
+            if (display_parse_refresh_packet(&p, &period_ns) &&
+                display_period_ns_.exchange(period_ns, std::memory_order_relaxed) != period_ns) {
+              pace_.set_period(period_ns);
+              say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
+                   static_cast<long long>(period_ns));
+            }
           }
-        } else if (p.magic == kDisplaySlack) {
-          budget_seq_ = p.a;
-          ready_age_ = p.d;
-          budget_ = static_cast<uint64_t>(p.c) << 32 | p.b;
-        } else if (p.magic == kDisplayOnGlass) {
-          const uint64_t budget = p.a == budget_seq_ ? budget_ : 0;
-          const uint64_t ready_age = p.a == budget_seq_ ? ready_age_ : 0;
-          ready_age_ = 0;
-          budget_ = 0;
-          // The frame's swap, with the time where it is the swap's (swap_images.hpp).
-          bool timed = false;
-          uint64_t sent = 0;
-          if (const uint32_t swap = frame_swaps_.on_glass(p.a, &timed, &sent)) {
-            const uint64_t glass = timed ? (static_cast<uint64_t>(p.c) << 32 | p.b) : 0;
-            const uint64_t age = sent && glass > sent && glass - sent <= UINT32_MAX ? glass - sent : 0;
-            const uint64_t transit = ready_age && ready_age < age ? age - ready_age : 0;
-            if (timed) shown_locked({swap, glass, p.d, budget, (age << 32) | transit});
-            else shown_locked({swap, 0, 0});
-          }
-        } else if (p.magic == kDisplayShowing) {
-          // Older APKs can acknowledge a buffer while SurfaceFlinger still uses it.
-          const bool compatible = p.c == kDisplayVersion;
-          const bool showing = compatible && p.a != 0;
-          if (showing != showing_) say_("the display: the app %s", showing ? "shows it" : "has no surface");
-          // Losing the layer does not release submitted images. The app can still acknowledge them.
-          release_fences_ = compatible && p.b != 0;
-          tells_glass_times_ = compatible && (p.d & kDisplayTellsGlassTimes) != 0;
-          paces_frames_ = compatible && (p.d & kDisplayPacesFrames) != 0;
-          // 重新取得显示层后从首帧开始计时，同一层的重复通知保留当前统计。
-          if (showing && !showing_) reset_counts_locked(0);
-          showing_ = showing;
-          hidden_by_app_ = DisplayGate::is_hidden_showing(compatible, showing, p.d, kDisplayShowingHidden);
-          sync_gate_locked();
-        } else if (p.magic == kDisplayRefresh) {
-          int64_t period_ns = 0;
-          if (display_parse_refresh_packet(&p, &period_ns) &&
-              display_period_ns_.exchange(period_ns, std::memory_order_relaxed) != period_ns) {
-            pace_.set_period(period_ns);
-            say_("the display: live refresh %.1f Hz (%lld ns)", 1e9 / static_cast<double>(period_ns),
-                 static_cast<long long>(period_ns));
-          }
+          if (fence >= 0) close(fence);
         }
-        if (fence >= 0) close(fence);
+        if (boost_cb) boost_cb(boost_ctx);
       }
       // Wake any producer send before taking its lock and closing the link.
       shutdown(socket_fd, SHUT_RDWR);
@@ -687,4 +701,6 @@ class DisplayOut {
   double since_ = 0;
   uint32_t frames_ = 0, presented_ = 0, released_ = 0, dropped_ = 0, waited_ = 0, failures_ = 0;
   int panvk_polling_ = 0;
+  void (*touch_boost_cb_)(void*) = nullptr;
+  void* touch_boost_ctx_ = nullptr;
 };

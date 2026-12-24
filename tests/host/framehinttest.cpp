@@ -2231,6 +2231,48 @@ void test_no_import_workers_and_fresh_other_priority() {
   }
 }
 
+void test_touch_boost() {
+  Fake fake;
+  g = &fake;
+  fake.threads = {101, 102};
+  fake.guests = {{201, "com.apple.SpringBoard"}};
+  FrameHint hint(seam_say, test_seams(), &fake);
+  // Before any session exists, boost is a no-op.
+  hint.boost();
+  check(fake.workload_increases.empty() && fake.reports.empty(),
+        "touch boost without an active session is a no-op");
+
+  hint.add_guest(201, true);
+  hint.report(4000000, 8000000);
+  const size_t base_reports = fake.reports.size();
+  fake.now += 50000000;
+  hint.boost();
+  check(fake.workload_increases.size() == 2,
+        "touch boost notifies both host and guest sessions");
+  check(fake.workload_increases[0].cpu && fake.workload_increases[0].gpu &&
+            fake.workload_increases[0].name == "idroid-touch",
+        "host touch boost requests CPU+GPU headroom");
+  check(fake.workload_increases[1].cpu && !fake.workload_increases[1].gpu &&
+            fake.workload_increases[1].name == "idroid-touch",
+        "guest touch boost requests CPU headroom");
+  check(fake.reports.size() == base_reports + 2 &&
+            fake.reports[base_reports] == 9000000 &&
+            fake.reports[base_reports + 1] == 9000000,
+        "touch boost reports 1.5x effective target duration (6 ms -> 9 ms)");
+
+  // Throttled within 100 ms.
+  fake.now += 99999999;
+  hint.boost();
+  check(fake.workload_increases.size() == 2 && fake.reports.size() == base_reports + 2,
+        "touch boost is throttled within 100 ms");
+
+  // Allowed again once 100 ms has elapsed.
+  fake.now += 1;
+  hint.boost();
+  check(fake.workload_increases.size() == 4 && fake.reports.size() == base_reports + 4,
+        "touch boost fires again after 100 ms throttle");
+}
+
 int main() {
   test_frame_policy();
   test_timeout_samples();
@@ -2275,6 +2317,7 @@ int main() {
   test_guest_reprunes_on_transient_exit();
   test_live_proc_drops_vanished_host_tid();
   test_no_import_workers_and_fresh_other_priority();
+  test_touch_boost();
   if (failures) {
     fprintf(stderr, "%d failed\n", failures);
     return 1;

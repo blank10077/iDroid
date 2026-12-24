@@ -77,6 +77,7 @@ enum {
   kDisplaySlack = 0x4c534449,       // 'IDSL'
   kDisplayOnGlass = 0x54504449,   // 'IDPT'
   kDisplayFrameTime = 0x4d544449,  // 'IDTM'
+  kDisplayTouchBoost = 0x54424449, // 'IDBT'
 };
 
 enum {
