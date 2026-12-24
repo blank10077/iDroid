@@ -958,10 +958,27 @@ void test_carplay() {
   wifi::report(r);
   strcpy(g_exe_path, "/usr/libexec/another");
   check(!wifi::carplay_link(), "unrelated processes keep Android's normal route");
+  strcpy(g_exe_path, "/usr/libexec/configd");
+  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
+        "configd observes CarPlay IPv4 for SCDynamicStore updates");
+  strcpy(g_exe_path, "/usr/sbin/wifid");
+  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder &&
+            wifi::control_plane(),
+        "wifid observes CarPlay IPv4 and control-plane media when CarPlay is enabled");
+  strcpy(g_exe_path, "/usr/sbin/mediaserverd");
+  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
+        "mediaserverd observes CarPlay IPv4 for wireless audio routing");
+  strcpy(g_exe_path, "/usr/libexec/audiomxd");
+  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
+        "audiomxd observes CarPlay IPv4 for wireless audio routing");
+  strcpy(g_exe_path, "/usr/sbin/mDNSResponder");
+  check(wifi::carplay_link().local == r.ipv4_addr && wifi::carplay_link().mdns_responder,
+        "mDNSResponder observes CarPlay IPv4 with mdns_responder flag");
   strcpy(g_exe_path, "/usr/libexec/airplayd");
   auto link = wifi::carplay_link();
   check(link.local == r.ipv4_addr && link.mask == r.ipv4_mask && link.peer == r.carplay_peer &&
-        link.session == r.carplay_session, "session keeps real local address and negotiated peer");
+        link.session == r.carplay_session && !link.mdns_responder,
+        "session keeps real local address and negotiated peer");
   for (uint32_t ip : {0u, 0x7f000001u, 0xc0a80100u, 0xc0a801ffu, 0xc0a80132u, 0xc0a80216u, 0xe00000fbu}) {
     auto bad = r;
     bad.carplay_peer = htonl(ip);
@@ -1032,6 +1049,8 @@ void test_carplay() {
   check(!wifi::carplay_link(), "panel reconnect waits for a new report");
   wifi::set_client_connected(false);
   g_carplay = false;
+  strcpy(g_exe_path, "/usr/sbin/wifid");
+  check(!wifi::control_plane(), "control_plane stays off when CarPlay is disabled");
   g_exe_path[0] = 0;
 }
 

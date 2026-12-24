@@ -55,6 +55,7 @@ static_assert(sizeof(Report) == 84 && offsetof(Report, carplay_peer) == 76);
 
 struct CarPlayLink {
   uint32_t local = 0, mask = 0, peer = 0, session = 0, epoch = 0;
+  bool mdns_responder = false;
   explicit operator bool() const { return session != 0; }
   bool operator==(const CarPlayLink&) const = default;
 };
@@ -129,6 +130,7 @@ bool next_command(uint32_t after_seq, Command* out, uint32_t* new_cursor);
 void current(Report* out);
 bool powered();
 bool associated();
+bool control_plane();
 
 // Fork hooks for per-process kernel-event socket state.
 void before_fork();
