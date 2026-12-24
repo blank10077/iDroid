@@ -12,6 +12,7 @@ import android.net.LocalSocketAddress;
 import android.net.Network;
 import android.net.NetworkCapabilities;
 import android.net.NetworkRequest;
+import android.net.wifi.WifiManager;
 import android.net.wifi.WifiNetworkSpecifier;
 import android.os.Build;
 import android.os.Handler;
@@ -41,9 +42,11 @@ final class CarPlay {
     private static int sequence;  // main handler, never zero on the wire
     private final Context app;
     private final ConnectivityManager cm;
+    private final WifiManager wifiManager;
     private final Handler main = new Handler(Looper.getMainLooper());
     private volatile Request request; // written only on the main handler
     private volatile Link link;
+    private WifiManager.MulticastLock multicastLock;
     private LocalSocket bound;
     private LocalServerSocket server;
 
@@ -68,6 +71,28 @@ final class CarPlay {
     private CarPlay(Context context) {
         app = context.getApplicationContext();
         cm = app.getSystemService(ConnectivityManager.class);
+        wifiManager = app.getSystemService(WifiManager.class);
+    }
+
+    private synchronized void acquireMulticastLock() {
+        if (current != this || wifiManager == null) return;
+        try {
+            if (multicastLock == null) {
+                multicastLock = wifiManager.createMulticastLock("idroid-carplay-mdns");
+                multicastLock.setReferenceCounted(false);
+            }
+            if (!multicastLock.isHeld()) multicastLock.acquire();
+        } catch (RuntimeException failure) {
+            Log.w(TAG, "Unable to acquire CarPlay multicast lock");
+        }
+    }
+
+    private synchronized void releaseMulticastLock() {
+        if (multicastLock != null) {
+            try {
+                if (multicastLock.isHeld()) multicastLock.release();
+            } catch (RuntimeException ignored) { }
+        }
     }
 
     static synchronized void configure(Context c, boolean enable) {
@@ -87,6 +112,7 @@ final class CarPlay {
         if (old == null) return;
         current = null;
         old.link = null;
+        old.releaseMulticastLock();
         old.closeServer();
         old.main.post(() -> old.release(old.request));
     }
@@ -211,6 +237,7 @@ final class CarPlay {
         main.removeCallbacks(expected.expiry);
         request = null;
         link = null;
+        releaseMulticastLock();
         if (expected.pending == null) {
             try { cm.unregisterNetworkCallback(expected); } catch (RuntimeException ignored) { }
         }
@@ -290,10 +317,12 @@ final class CarPlay {
             if (onLink) {
                 main.removeCallbacks(expiry);
                 waiting = false;
+                acquireMulticastLock();
                 if (link == null) Log.i(TAG, "Head unit network ready");
                 link = new Link(network, caps, props, ssid, peer, session);
             } else {
                 link = null;
+                releaseMulticastLock();
                 waitForAddress();
             }
             WifiLink.refresh();
