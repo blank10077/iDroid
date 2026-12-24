@@ -300,7 +300,8 @@ CarPlayLink carplay_locked() {
            (host == 1 || ((addr & host) && (addr & host) != host));
   };
   if (!unicast(r.ipv4_addr) || !unicast(r.carplay_peer)) return {};
-  return {r.ipv4_addr, r.ipv4_mask, r.carplay_peer, r.carplay_session, g_shared->carplay_epoch};
+  return {r.ipv4_addr, r.ipv4_mask, r.carplay_peer, r.carplay_session, g_shared->carplay_epoch,
+          (r.flags & kReportFlagFactorySubnet) != 0, false};
 }
 
 uint32_t enqueue_command_locked(CommandOp op, uint32_t arg = 0) {
@@ -1016,6 +1017,10 @@ Sys handle_set_a80211(const A80211Req& req) {
         lc.snr = static_cast<uint16_t>(std::max(0, lc.rssi + 95));
         {
           shm::Hold hold(g_shared->lock);
+          if (const auto cp = carplay_locked()) {
+            eff_addr = cp.local;
+            eff_mask = cp.mask;
+          }
           g_shared->effective_ipv4_addr = eff_addr;
           g_shared->effective_ipv4_mask = eff_mask;
           push_assoc_done_locked(1);
@@ -1076,13 +1081,37 @@ static bool vpn_route() {
   return route.published && (route.flags & 4) && !route.functional_type();
 }
 
+static bool is_carplay_media_daemon(const char* exe) {
+  return !strcmp(exe, "/usr/libexec/airplayd") ||
+         !strcmp(exe, "/usr/sbin/mediaserverd") ||
+         !strcmp(exe, "/usr/libexec/audiomxd");
+}
+
+static bool is_carplay_config_daemon(const char* exe) {
+  return !strcmp(exe, "/usr/libexec/configd") ||
+         !strcmp(exe, "/usr/sbin/wifid");
+}
+
+bool control_plane() {
+  if (!enabled()) return false;
+  return !strcmp(g_exe_path, "/usr/sbin/wifid") ||
+         !strcmp(g_exe_path, "/usr/libexec/configd") ||
+         !strcmp(g_exe_path, "/usr/libexec/airplayd") ||
+         !strcmp(g_exe_path, "/Applications/Preferences.app/Preferences") ||
+         !strcmp(g_exe_path, "/System/Library/CoreServices/SpringBoard.app/SpringBoard");
+}
+
 CarPlayLink carplay_link() {
   if (!g_carplay || !g_shared ||
-      (strcmp(g_exe_path, "/usr/libexec/airplayd") && strcmp(g_exe_path, "/usr/sbin/mDNSResponder")) ||
+      (!is_carplay_media_daemon(g_exe_path) &&
+       strcmp(g_exe_path, "/usr/sbin/mDNSResponder") &&
+       !is_carplay_config_daemon(g_exe_path)) ||
       !identity::phone())
     return {};
   shm::Hold hold(g_shared->lock);
-  return carplay_locked();
+  CarPlayLink link = carplay_locked();
+  if (link && !strcmp(g_exe_path, "/usr/sbin/mDNSResponder")) link.mdns_responder = true;
+  return link;
 }
 
 // Do not retain a second open reference to a socket: the guest's last
@@ -1114,7 +1143,7 @@ static void* watch_carplay(void*) {
 }
 
 bool watch_carplay_socket(int fd, const CarPlayLink& link, int pinned) {
-  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || vpn_route()) return false;
+  if (!link || !is_carplay_media_daemon(g_exe_path) || vpn_route()) return false;
   std::lock_guard<std::mutex> hold(g_kev_lock);
   struct stat st{};
   if (fstat(fd, &st) || !S_ISSOCK(st.st_mode)) return false;
@@ -1148,7 +1177,8 @@ void set_bind_socket_path(const char* wifi_path) {
 // on its private Unix socket, with the session checked on both sides. Never
 // hold the arena lock while waiting for Android.
 BindResult bind_carplay_socket(int fd, const CarPlayLink& link) {
-  if (!link || strcmp(g_exe_path, "/usr/libexec/airplayd") || carplay_link() != link || vpn_route()) return BindResult::kNotSent;
+  const bool allowed = is_carplay_media_daemon(g_exe_path) || !strcmp(g_exe_path, "/usr/sbin/mDNSResponder");
+  if (!link || !allowed || carplay_link() != link || vpn_route()) return BindResult::kNotSent;
   int family = 0, protocol = 0;
   socklen_t size = sizeof family;
   if (getsockopt(fd, SOL_SOCKET, SO_DOMAIN, &family, &size) ||
@@ -1307,7 +1337,12 @@ void report(const Report& r) {
       g_shared->report.carplay_peer = 0;
       g_shared->report.carplay_session = 0;
     }
-    if (previous != carplay_locked()) ++g_shared->carplay_epoch;
+    const auto active_cp = carplay_locked();
+    if (previous != active_cp) ++g_shared->carplay_epoch;
+    if (active_cp) {
+      eff_addr = active_cp.local;
+      eff_mask = active_cp.mask;
+    }
     g_shared->effective_ipv4_addr = eff_addr;
     g_shared->effective_ipv4_mask = eff_mask;
     g_shared->has_report = true;
