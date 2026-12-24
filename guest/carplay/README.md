@@ -10,8 +10,9 @@ register only the `avc1` encoder.
 
 This experimental path is off by default. Use Android 16 or later with
 a regular iPhone14,7 guest on 24B156. The receiver must already be
-paired with Android and support Wireless iAP, a WPA2 access point and
-an IPv4 CarPlay session. Authentication remains between the guest and
+paired with Android and support Wireless iAP, a WPA2 or WPA3 access point and
+an IPv4 CarPlay session (either via `0x4301` or credential-only `0x5701`/`0x5703`
+handoff with DHCP/gateway peer discovery). Authentication remains between the guest and
 the receiver. No accessory credentials are provided by this project.
 
 1. Build the VideoToolbox encoder plug-in (`scripts/build-airplay.sh`)
