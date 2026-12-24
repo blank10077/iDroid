@@ -4680,14 +4680,15 @@ bool report_fits(const HidService& d) {
   uint32_t free = head > tail ? head - tail : kHidQueueSize - tail + head;
   const Node& n = g_nodes[d.node];
   if (n.car_touch) {
-    // At most five changed fingers, five cancellations and one tail wrap.
-    return free > 11 * (4 + 6 * (sizeof(HidEventHeader) + sizeof(HidDigitizerEventData)));
+    // At most five slot restarts (up + down = 10), five cancellations, and one tail wrap.
+    return free > 16 * (4 + 6 * (sizeof(HidEventHeader) + sizeof(HidDigitizerEventData)));
   }
   constexpr size_t key = 4 + sizeof(HidEventHeader) + sizeof(HidKeyboardEventData);
   if (n.car_controls) {
     constexpr size_t ctrl = std::max(key, 4 + sizeof(HidEventHeader) + sizeof(HidScrollEventData));
-    // One incoming event, all currently held key releases on unplug, and one wrap entry.
-    return free > (g_car_controls_held.size() + 2) * ctrl;
+    // One incoming event, all currently held releases, one prospective release if the
+    // incoming event is a key-down, and one wrap entry.
+    return free > (g_car_controls_held.size() + 3) * ctrl;
   }
   if (n.keyboard >= 0) {
     // One new down, all ups, power off/on during handoff, and wrap padding.
@@ -4735,6 +4736,9 @@ void deliver_car_touch(const carplay::TouchFrame& frame) {
     bool down = frame.finger[i].down;
     float x = down ? frame.finger[i].x : f.x;
     float y = down ? frame.finger[i].y : f.y;
+    if ((frame.restart_mask & (1u << i)) && f.down) {
+      touch_from_host(service, i, 2, f.x, f.y, frame.time_ns);
+    }
     if (down == f.down && (!down || (f.x == x && f.y == y))) continue;
     touch_from_host(service, i, down ? (f.down ? 1 : 0) : 2, x, y, frame.time_ns);
   }
@@ -4870,8 +4874,11 @@ void submit_car_touch(int source, const carplay::TouchFrame& frame) {
     g_car_touch_pending.push_back(frame);
   } else {
     // Every TouchFrame is a complete five-slot snapshot: retain the ordered burst
-    // prefix and keep the latest snapshot so final lifts are never lost.
+    // prefix and keep the latest snapshot (preserving any slot restart edge) so
+    // final lifts are never lost.
+    uint8_t prev_restart = g_car_touch_pending.back().restart_mask;
     g_car_touch_pending.back() = frame;
+    g_car_touch_pending.back().restart_mask |= prev_restart;
   }
   if (d.queue && d.notify_port) schedule_drain();
 }
@@ -5518,6 +5525,7 @@ void* deliver_buttons(void*) {
     hostlink::DeviceInfo display{};
     hostlink::DeviceInfo controls_display{};
     carplay::TouchFrame frame{};
+    bool same_owner_republish = false;
     const uint32_t seen = g_buttons->changed.load();
     enum { Idle, Button, Display, ControlsDisplay, CarControl, Touch } action = Idle;
     {
@@ -5532,9 +5540,11 @@ void* deliver_buttons(void*) {
         display = g_buttons->display;
         action = Display;
       } else if (display_owner && g_car_controls.node >= 0 && controls_source != g_buttons->controls.source) {
+        const int prev_owner_gen = controls_owner_gen;
         controls_source = g_buttons->controls.source;
         controls_owner_gen = g_buttons->controls.owner_gen;
         controls_display = g_buttons->controls_display;
+        same_owner_republish = (prev_owner_gen != 0 && controls_owner_gen == prev_owner_gen && controls_source != 0);
         action = ControlsDisplay;
       } else if (display_owner && controls_source && g_buttons->controls.pop(car_report)) {
         if (car_report.owner_gen == controls_owner_gen) action = CarControl;
@@ -5552,9 +5562,22 @@ void* deliver_buttons(void*) {
       if (!source || g_car_touch.source >= 0) hotplug_device(g_car_touch, g_car_touch.source, nullptr);
       if (source) hotplug_device(g_car_touch, source, &display);
     } else if (action == ControlsDisplay) {
+      // Metadata republish (e.g. touchscreen supplying displayUUID to an already-open
+      // controls attachment from the same owner generation) must preserve buffered
+      // discovery events and restore still-held keys onto the republished service.
+      std::deque<carplay::ControlEvent> saved_pending;
+      std::vector<uint32_t> saved_held;
+      if (same_owner_republish) {
+        saved_pending = std::move(g_car_controls_pending);
+        saved_held = g_car_controls_held;
+      }
       if (!controls_source || g_car_controls.source >= 0)
         hotplug_device(g_car_controls, g_car_controls.source, nullptr);
       if (controls_source) hotplug_device(g_car_controls, controls_source, &controls_display);
+      if (same_owner_republish) {
+        g_car_controls_held = std::move(saved_held);
+        g_car_controls_pending = std::move(saved_pending);
+      }
     } else if (action == CarControl) {
       submit_car_control_local(controls_source, car_report);
     } else if (action == Touch) {
@@ -5639,13 +5662,19 @@ int32_t create_car_buttons(Connection& cn, const Value& props, const Value& desc
   {
     shm::Hold hold(g_buttons->lock);
     const int32_t self = proc::self_pid();
-    bool first_for_owner = false;
-    buttons->owner_gen = g_buttons->controls.attach(self, &first_for_owner);
     // Inherit displayUUID only from an active touchscreen owned by this same producer.
     if (!ctrl.uuid[0] && g_buttons->touches.source != 0 &&
         g_buttons->touches.producer_pid == self && g_buttons->display.uuid[0]) {
       memcpy(ctrl.uuid, g_buttons->display.uuid, sizeof ctrl.uuid);
     }
+    // A different explicit displayUUID from the same producer PID starts a new
+    // replacement display generation so old controls cannot keep submitting to it.
+    const bool display_replaced =
+        g_buttons->controls.source != 0 && g_buttons->controls.producer_pid == self &&
+        ctrl.uuid[0] != 0 && g_buttons->controls_display.uuid[0] != 0 &&
+        strcmp(g_buttons->controls_display.uuid, ctrl.uuid) != 0;
+    bool first_for_owner = false;
+    buttons->owner_gen = g_buttons->controls.attach(self, &first_for_owner, display_replaced);
     if (first_for_owner || !g_buttons->controls.source ||
         (!g_buttons->controls_display.uuid[0] && ctrl.uuid[0])) {
       g_buttons->controls_display = ctrl;
@@ -5729,7 +5758,7 @@ int32_t button_method(Connection& cn, uint32_t selector, const std::vector<uint6
         carplay::TouchTracker next_tracker = cn.car_touch->tracker;
         carplay::TouchFrame frame{};
         if (scalars.size() != 1 ||
-            !next_tracker.decode(cn.car_touch->layout, input, frame.finger))
+            !next_tracker.decode(cn.car_touch->layout, input, frame.finger, &frame.restart_mask))
           return kIOReturnBadArgument;
         frame.time_ns = now_ns();
         {

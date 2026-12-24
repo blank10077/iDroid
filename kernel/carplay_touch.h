@@ -75,6 +75,7 @@ inline bool accepts_button_device(std::string_view executable, std::string_view 
 struct TouchFrame {
   Contact finger[kMaxTouchSlots];
   uint64_t time_ns;  // monotonic time of receipt, before a possible queue stall
+  uint8_t restart_mask = 0;  // bit i: slot i lifted an old contact and immediately started a new one
 };
 
 struct TouchQueue {
@@ -114,8 +115,14 @@ struct TouchQueue {
     // Every frame is a complete absolute snapshot of all five slots. If the
     // reader stalls, retain the leading edges and replace the final snapshot
     // with the most recent one so no final lift is ever lost.
-    if (count < capacity) ++count;
-    frames[(head + count - 1) % capacity] = frame;
+    if (count < capacity) {
+      ++count;
+      frames[(head + count - 1) % capacity] = frame;
+    } else {
+      TouchFrame merged = frame;
+      merged.restart_mask |= frames[(head + count - 1) % capacity].restart_mask;
+      frames[(head + count - 1) % capacity] = merged;
+    }
     return true;
   }
 
@@ -144,7 +151,9 @@ struct ControlEvent {
 };
 
 struct ControlQueue {
-  static constexpr unsigned capacity = 64;
+  static constexpr unsigned kNormalCapacity = 64;
+  static constexpr unsigned kTeardownReserve = 32;
+  static constexpr unsigned capacity = kNormalCapacity + kTeardownReserve;
   ControlEvent events[capacity];
   unsigned head, count;
   int source, last_source;        // published service generation for backboardd
@@ -152,8 +161,8 @@ struct ControlQueue {
   uint32_t refs;
   int32_t producer_pid;  // guest PID, retained until the reader has been woken
 
-  int attach(int32_t pid, bool* first_for_owner = nullptr) {
-    if (producer_pid != pid || owner_gen == 0 || refs == 0) {
+  int attach(int32_t pid, bool* first_for_owner = nullptr, bool force_new_owner = false) {
+    if (force_new_owner || producer_pid != pid || owner_gen == 0 || refs == 0) {
       producer_pid = pid;
       last_owner_gen = last_owner_gen == INT32_MAX ? 1 : last_owner_gen + 1;
       owner_gen = last_owner_gen;
@@ -175,31 +184,59 @@ struct ControlQueue {
 
   bool is_owner(int gen) const { return gen != 0 && gen == owner_gen && source != 0; }
 
-  // Atomic batch enqueue: either every event in the report fits or none is
-  // written, so the caller can return kIOReturnNoSpace without mutating its
-  // button state. On teardown of a non-final sibling connection, set
-  // drop_scroll_if_full=true to evict stale rotary scroll items before
-  // dropping key releases.
-  bool push_batch(int gen, const ControlEvent* batch, size_t n, bool drop_scroll_if_full = false) {
+  // Atomic batch enqueue: normal reports share kNormalCapacity so kTeardownReserve
+  // slots remain available for sibling teardown releases without ever evicting
+  // another connection's pending key-up. Under repeated teardown pressure, stale
+  // scroll entries and superseded transitions for the same (page, usage) are
+  // compacted while preserving each usage's final state.
+  bool push_batch(int gen, const ControlEvent* batch, size_t n, bool teardown = false) {
     if (!is_owner(gen)) return false;
     if (n == 0) return true;
-    if (n > capacity) return false;
-    if (capacity - count < n) {
-      if (!drop_scroll_if_full) return false;
-      // Compact out scroll entries first so key-up releases always fit.
+    const unsigned limit = teardown ? capacity : kNormalCapacity;
+    if (n > limit) return false;
+    if (count + n > limit) {
+      if (!teardown) return false;
       ControlEvent kept[capacity];
       unsigned kept_n = 0;
       for (unsigned i = 0; i < count; ++i) {
         const ControlEvent& e = events[(head + i) % capacity];
         if (!e.is_scroll) kept[kept_n++] = e;
       }
-      // If non-scroll items still overflow, drop oldest entries to make room
-      // for the teardown key releases.
-      unsigned drop = (kept_n + n > capacity) ? static_cast<unsigned>(kept_n + n - capacity) : 0;
-      unsigned keep = kept_n - drop;
-      for (unsigned i = 0; i < keep; ++i) events[i] = kept[drop + i];
+      if (kept_n + n > capacity) {
+        // Deduplicate by (page, usage) keeping the latest transition per usage so
+        // no surviving connection's final release is ever discarded.
+        ControlEvent compacted[capacity];
+        unsigned comp_n = 0;
+        for (unsigned i = 0; i < kept_n; ++i) {
+          const ControlEvent& e = kept[i];
+          bool replaced = false;
+          for (unsigned j = 0; j < comp_n; ++j) {
+            if (compacted[j].page == e.page && compacted[j].usage == e.usage) {
+              compacted[j] = e;
+              replaced = true;
+              break;
+            }
+          }
+          if (!replaced) compacted[comp_n++] = e;
+        }
+        // Also drop older entries superseded by a release in `batch`.
+        kept_n = 0;
+        for (unsigned i = 0; i < comp_n; ++i) {
+          bool in_batch = false;
+          for (size_t b = 0; b < n; ++b) {
+            if (!batch[b].is_scroll && batch[b].page == compacted[i].page &&
+                batch[b].usage == compacted[i].usage) {
+              in_batch = true;
+              break;
+            }
+          }
+          if (!in_batch) kept[kept_n++] = compacted[i];
+        }
+      }
+      if (kept_n + n > capacity) return false;
+      for (unsigned i = 0; i < kept_n; ++i) events[i] = kept[i];
       head = 0;
-      count = keep;
+      count = kept_n;
     }
     for (size_t i = 0; i < n; ++i) {
       ControlEvent ev = batch[i];
@@ -697,9 +734,15 @@ struct TouchTracker {
     return -1;
   }
 
-  int alloc_slot(uint32_t id) {
+  int alloc_slot(uint32_t id, uint8_t avoid_mask = 0) {
     int existing = find_slot(id);
     if (existing >= 0) return existing;
+    for (size_t i = 0; i < kMaxTouchSlots; ++i) {
+      if (slot_id[i] == kFreeId && !(avoid_mask & (1u << i))) {
+        slot_id[i] = id;
+        return static_cast<int>(i);
+      }
+    }
     for (size_t i = 0; i < kMaxTouchSlots; ++i) {
       if (slot_id[i] == kFreeId) {
         slot_id[i] = id;
@@ -709,7 +752,9 @@ struct TouchTracker {
     return -1;
   }
 
-  bool decode(const TouchLayout& layout, std::string_view report, Contact (&out)[kMaxTouchSlots]) {
+  bool decode(const TouchLayout& layout, std::string_view report, Contact (&out)[kMaxTouchSlots],
+              uint8_t* out_restart_mask = nullptr) {
+    if (out_restart_mask) *out_restart_mask = 0;
     if (!layout.width || !layout.height || layout.slot_count == 0 || report.size() != layout.report_bytes)
       return false;
     const uint8_t* payload = reinterpret_cast<const uint8_t*>(report.data());
@@ -789,6 +834,8 @@ struct TouchTracker {
     }
 
     uint8_t pkt_down_mask = 0;
+    uint8_t released_in_pkt = 0;
+    uint8_t restart_mask = 0;
     for (uint32_t i = 0; i < nslots; ++i) {
       const TouchSlotLayout& sl = layout.slots[i];
       bool down = read_tip(sl);
@@ -812,8 +859,9 @@ struct TouchTracker {
       if (sl.slot.present) {
         uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
         if (down) {
-          int s = alloc_slot(cid);
+          int s = alloc_slot(cid, released_in_pkt);
           if (s >= 0) {
+            if (released_in_pkt & (1u << s)) restart_mask |= static_cast<uint8_t>(1u << s);
             finger[s] = {true, fx, fy};
             pkt_down_mask |= static_cast<uint8_t>(1u << s);
             frame_seen_mask |= static_cast<uint8_t>(1u << s);
@@ -823,6 +871,7 @@ struct TouchTracker {
           // Ignore trailing zero-padded unused slots that collide with an active
           // contact ID already reported down in this same packet.
           if (s >= 0 && !(pkt_down_mask & (1u << s))) {
+            if (finger[s].down) released_in_pkt |= static_cast<uint8_t>(1u << s);
             finger[s] = {false, fx, fy};
             slot_id[s] = kFreeId;
             frame_seen_mask |= static_cast<uint8_t>(1u << s);
@@ -860,6 +909,7 @@ struct TouchTracker {
       }
     }
 
+    if (out_restart_mask) *out_restart_mask = restart_mask;
     for (size_t i = 0; i < kMaxTouchSlots; ++i) out[i] = finger[i];
     return true;
   }

@@ -1315,6 +1315,150 @@ static void test_carplay_controls() {
   expect("close ctrl C", hid_request(2816, mig::Kobj::kIoConnect, ctrl_c).ret, 0);
   expect("close touch A", hid_request(2816, mig::Kobj::kIoConnect, touch_a).ret, 0);
   expect("close ctrl B", hid_request(2816, mig::Kobj::kIoConnect, ctrl_b).ret, 0);
+
+  // 4. Overlapping display replacement from one PID: registering controls for display E
+  //    (distinct explicit UUID) while display D's controls are still open advances owner_gen,
+  //    rejects late reports from D, and keeps E alive after D closes.
+  auto ctrl_d = open_res();
+  auto ctrl_e = open_res();
+  expect("create ctrl D",
+         create_hid(ctrl_d, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc),
+                    "dddddddd-1111-4000-8000-0123456789ab"), 0);
+  expect("create overlapping ctrl E with distinct UUID",
+         create_hid(ctrl_e, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc),
+                    "eeeeeeee-2222-4000-8000-0123456789ab"), 0);
+  expect("replaced ctrl D cannot send", send_ctrl(ctrl_d, 0x01, 0), no_device);
+  expect("replaced ctrl D RegisterService fails", call_method(ctrl_d, 4, {}, nullptr, 0, 0).ret, no_device);
+  expect("close replaced ctrl D", hid_request(2816, mig::Kobj::kIoConnect, ctrl_d).ret, 0);
+  expect("replacement ctrl E survives D close", send_ctrl(ctrl_e, 0x01, 0), 0);
+  expect("close ctrl E", hid_request(2816, mig::Kobj::kIoConnect, ctrl_e).ret, 0);
+
+  // 5. Controls-first registration without UUID followed by touchscreen supplying UUID:
+  //    buffered tap and held key must survive the metadata republish and arrive once
+  //    backboardd opens the republished CarPlayControls service.
+  auto ctrl_f = open_res();
+  auto touch_f = open_res();
+  expect("create controls F without UUID",
+         create_hid(ctrl_f, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), nullptr), 0);
+  // Press Play/Pause (held) + Siri tap (press then release) + wheel=+1 before touchscreen arrives.
+  expect("ctrl F pre-UUID press+tap+wheel", send_ctrl(ctrl_f, 0x03, 1), 0);
+  expect("ctrl F pre-UUID release Siri, keep Play/Pause held", send_ctrl(ctrl_f, 0x01, 0), 0);
+  {
+    int to_child[2]{-1, -1}, to_parent[2]{-1, -1};
+    expect("pipes for controls-first test", pipe(to_child) == 0 && pipe(to_parent) == 0, 1);
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      close(to_child[1]);
+      close(to_parent[0]);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, ctrl_any, ctrl_uuid;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(ctrl_any, "<dict><key>Product</key><string>CarPlay Controls</string></dict>");
+      putCStr(ctrl_uuid,
+              "<dict><key>Product</key><string>CarPlay Controls</string>"
+              "<key>displayUUID</key><string>ffffffff-3333-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_any) == ~0ull) usleep(1000);
+      // Let deliver_buttons drain the pre-UUID events into g_car_controls_pending.
+      usleep(20000);
+      char ack = 1;
+      if (write(to_parent[1], &ack, 1) != 1) _exit(3);
+      // Wait for parent to register touchscreen F and supply the displayUUID.
+      char go = 0;
+      if (read(to_child[0], &go, 1) != 1) _exit(4);
+      // Wait for CarPlayControls (not touchscreen) to republish with touchscreen F's UUID.
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_uuid) == ~0ull) usleep(1000);
+      const uint64_t ctrl_obj = ipc::g_last_io_object;
+      uint64_t qconn = 0;
+      uint32_t* q = open_hid_queue(ctrl_obj, qconn);
+      if (!q || hid_request(2818, mig::Kobj::kIoConnect, qconn).ret) _exit(5);
+      // All 4 buffered events (1 scroll, 2 downs, 1 up) must arrive intact on open.
+      int scrolls = 0, downs = 0, ups = 0;
+      for (int wait = 0; wait < 200 && (scrolls < 1 || downs < 2 || ups < 1); ++wait) {
+        uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+        scrolls = downs = ups = 0;
+        while (at < end) {
+          const uint32_t* e = q + 3 + at / 4;
+          uint32_t sz = e[0];
+          uint32_t type = e[9];
+          if (type == 6) ++scrolls;
+          else if (type == 3) {
+            if (e[13]) ++downs;
+            else ++ups;
+          }
+          at += 4 + sz;
+        }
+        if (scrolls < 1 || downs < 2 || ups < 1) usleep(5000);
+      }
+      if (scrolls != 1 || downs != 2 || ups != 1) _exit(6);
+
+      // 6. Wrapped queue reservation test (Play/Pause is currently held = 1 held key):
+      //    With head=256 and tail=65488 (free=264 > (1+3)*64=256), an incoming Siri key-down
+      //    wraps cleanly to offset 0..64 and leaves enough space before head=256 for BOTH
+      //    held key releases (Play/Pause + Siri) on immediate detach!
+      //    First verify head=192, tail=65488 (free=200 <= 256) blocks Siri down in pending,
+      //    then advance head=260 (free=268 > 256) so Siri down + immediate detach releases
+      //    all fit after wrapping to offset 0.
+      __atomic_store_n(&q[1], 192u, __ATOMIC_RELEASE);
+      __atomic_store_n(&q[2], 65488u, __ATOMIC_RELEASE);
+      if (write(to_parent[1], &ack, 1) != 1) _exit(7);
+      if (read(to_child[0], &go, 1) != 1) _exit(8);
+      usleep(20000);
+      // Must still be buffered (tail unchanged at 65488) because free=200 <= (1+3)*64.
+      if (__atomic_load_n(&q[2], __ATOMIC_ACQUIRE) != 65488u) _exit(9);
+      // Now advance head to 260 (free=268 > 256): retry_reports delivers Siri down at offset 0..64.
+      __atomic_store_n(&q[1], 260u, __ATOMIC_RELEASE);
+      for (int wait = 0; wait < 200 && __atomic_load_n(&q[2], __ATOMIC_ACQUIRE) == 65488u; ++wait)
+        usleep(5000);
+      if (__atomic_load_n(&q[2], __ATOMIC_ACQUIRE) != 64u) _exit(10);
+      // Ask parent to detach ctrl F immediately and verify BOTH held releases (Play/Pause + Siri)
+      // land at offsets 64..192 without being dropped!
+      if (write(to_parent[1], &ack, 1) != 1) _exit(11);
+      if (read(to_child[0], &go, 1) != 1) _exit(12);
+      for (int wait = 0; wait < 200 && __atomic_load_n(&q[2], __ATOMIC_ACQUIRE) < 192u; ++wait)
+        usleep(5000);
+      uint32_t final_tail = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+      if (final_tail != 192u) _exit(13);
+      int wrap_downs = 0, wrap_ups = 0;
+      for (uint32_t at = 0; at < final_tail; ) {
+        const uint32_t* e = q + 3 + at / 4;
+        if (e[9] == 3) {
+          if (e[13]) ++wrap_downs;
+          else ++wrap_ups;
+        }
+        at += 4 + e[0];
+      }
+      _exit((wrap_downs == 1 && wrap_ups == 2) ? 0 : 14);
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    char ready = 0;
+    expect("reader buffered pre-UUID controls", read(to_parent[0], &ready, 1) == 1, 1);
+    expect("create touch F supplying UUID to ctrl F",
+           create_hid(touch_f, touch_desc, "ffffffff-3333-4000-8000-0123456789ab"), 0);
+    char go = 1;
+    expect("signal reader after touch F create", write(to_child[1], &go, 1) == 1, 1);
+    expect("reader ready for wrapped reservation test", read(to_parent[0], &ready, 1) == 1, 1);
+    // Press Siri while Play/Pause is still held -> 1 down event.
+    expect("send Siri down against near-wrap queue", send_ctrl(ctrl_f, 0x03, 0), 0);
+    expect("signal reader after Siri down", write(to_child[1], &go, 1) == 1, 1);
+    expect("reader observed wrapped Siri down", read(to_parent[0], &ready, 1) == 1, 1);
+    // Immediately detach ctrl F while both Play/Pause and Siri are held.
+    expect("terminate ctrl F immediately after wrap", call_method(ctrl_f, 1, {}, nullptr, 0, 0).ret, 0);
+    expect("signal reader after ctrl F detach", write(to_child[1], &go, 1) == 1, 1);
+    close(to_child[1]);
+    close(to_parent[0]);
+    int status = 0;
+    expect("buffered controls survive UUID republish and wrapped detach releases fit",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+  expect("close touch F", hid_request(2816, mig::Kobj::kIoConnect, touch_f).ret, 0);
+  expect("close ctrl F", hid_request(2816, mig::Kobj::kIoConnect, ctrl_f).ret, 0);
   g_exe_path[0] = 0;
 }
 

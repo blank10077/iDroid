@@ -509,35 +509,101 @@ int main() {
   assert(tracker.decode(serial_layout, make_serial(0, 0, 0, 0, 0), tracked));
   for (size_t i = 0; i < kMaxTouchSlots; ++i) assert(!tracked[i].down);
 
-  // ControlQueue unit tests: atomic push_batch, overflow rejection, teardown scroll eviction,
-  // multi-connection refs, generation isolation, and crash-safe wake ordering.
+  // Parallel multi-touch: Contact ID 1 lifting and Contact ID 6 starting in the SAME report
+  // must NOT reuse ID 1's just-released slot (so both the lift of slot 0 and down of slot 1
+  // are visible as distinct touches). When all 5 slots are full, reusing a just-released slot
+  // sets restart_mask so delivery emits an explicit lift before the new down.
+  static constexpr uint8_t parallel_2slot[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      // Finger 0
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      // Finger 1
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0xc0,
+  };
+  TouchLayout par_layout{};
+  assert(parse_descriptor(
+      std::string_view(reinterpret_cast<const char*>(parallel_2slot), sizeof parallel_2slot), &par_layout));
+  assert(par_layout.slot_count == 2 && par_layout.report_bytes == 12);
+  auto make_par = [](uint8_t t0, uint8_t id0, uint16_t x0, uint16_t y0,
+                     uint8_t t1, uint8_t id1, uint16_t x1, uint16_t y1) {
+    char buf[12] = {
+        static_cast<char>(t0), static_cast<char>(id0),
+        static_cast<char>(x0 & 0xff), static_cast<char>(x0 >> 8),
+        static_cast<char>(y0 & 0xff), static_cast<char>(y0 >> 8),
+        static_cast<char>(t1), static_cast<char>(id1),
+        static_cast<char>(x1 & 0xff), static_cast<char>(x1 >> 8),
+        static_cast<char>(y1 & 0xff), static_cast<char>(y1 >> 8),
+    };
+    return std::string(buf, sizeof buf);
+  };
+  TouchTracker ptracker{};
+  uint8_t rmask = 0;
+  // ID 1 starts at slot 0.
+  assert(ptracker.decode(par_layout, make_par(1, 1, 500, 500, 0, 0, 0, 0), tracked, &rmask));
+  assert(ptracker.find_slot(1) == 0 && tracked[0].down && !tracked[1].down && rmask == 0);
+  // Same packet: ID 1 lifts (slot 0) AND ID 6 starts at the exact same coordinates (500, 500).
+  // ID 6 must get slot 1 so slot 0 visibly lifts while slot 1 starts down!
+  assert(ptracker.decode(par_layout, make_par(0, 1, 500, 500, 1, 6, 500, 500), tracked, &rmask));
+  assert(!tracked[0].down && tracked[1].down && ptracker.find_slot(1) == -1 && ptracker.find_slot(6) == 1 && rmask == 0);
+  // Saturate all 5 slots (IDs 6, 2, 3, 4, 5), then lift ID 6 and start ID 9 in one packet:
+  // forced reuse of slot 1 must set restart_mask bit 1.
+  assert(ptracker.decode(par_layout, make_par(1, 2, 100, 100, 1, 3, 200, 200), tracked, &rmask));
+  assert(ptracker.decode(par_layout, make_par(1, 4, 300, 300, 1, 5, 400, 400), tracked, &rmask));
+  assert(ptracker.find_slot(6) == 1 && ptracker.find_slot(5) >= 0);
+  assert(ptracker.decode(par_layout, make_par(0, 6, 500, 500, 1, 9, 500, 500), tracked, &rmask));
+  assert((rmask & (1u << 1)) != 0 && tracked[1].down && ptracker.find_slot(9) == 1);
+
+  // ControlQueue unit tests: atomic push_batch, overflow rejection, teardown reserve preserving
+  // a surviving connection's key-up at the head of a saturated non-scroll ring, multi-connection
+  // refs, generation isolation, and crash-safe wake ordering.
   ControlQueue cq{};
   bool is_first = false;
   int gen1 = cq.attach(100, &is_first);
   assert(is_first && gen1 > 0 && cq.refs == 1);
   int src1 = cq.publish();
   assert(src1 > 0 && cq.is_owner(gen1));
-  // Fill 63 of 64 entries with scroll events, then verify 2-item batch is rejected atomically.
-  for (unsigned i = 0; i < ControlQueue::capacity - 1; ++i) {
-    ControlEvent sc{gen1, i, 0, 0, false, true, 0, 1, 0};
-    assert(cq.push_batch(gen1, &sc, 1));
+  // Put a surviving connection's key-up at the head of a saturated 64-slot non-scroll ring.
+  ControlEvent survivor_up{gen1, 1, 0x0c, 0xcd, false, false, 0, 0, 0};
+  assert(cq.push_batch(gen1, &survivor_up, 1));
+  for (unsigned i = 1; i < ControlQueue::kNormalCapacity - 1; ++i) {
+    ControlEvent k{gen1, i + 1, 0x0c, static_cast<uint16_t>(0x100 + i), true, false, 0, 0, 0};
+    assert(cq.push_batch(gen1, &k, 1));
   }
   ControlEvent two_keys[2] = {
       {gen1, 100, 0x0c, 0xcf, true, false, 0, 0, 0},
       {gen1, 100, 0x0c, 0x41, true, false, 0, 0, 0},
   };
   assert(!cq.push_batch(gen1, two_keys, 2));
-  assert(cq.count == ControlQueue::capacity - 1);  // neither item written
+  assert(cq.count == ControlQueue::kNormalCapacity - 1);  // neither item written
+  // Fill the final normal slot so all 64 normal slots hold non-scroll key events.
+  assert(cq.push_batch(gen1, &two_keys[0], 1));
+  assert(cq.count == ControlQueue::kNormalCapacity);
   // Second connection in same process increments refs without resetting queue.
   int gen1b = cq.attach(100, &is_first);
   assert(!is_first && gen1b == gen1 && cq.refs == 2);
-  // Teardown of one sibling with drop_scroll_if_full evicts scrolls so key-ups fit.
+  // Teardown of one sibling against the saturated non-scroll ring uses teardown reserve and
+  // MUST preserve survivor_up at the head untouched!
   ControlEvent key_ups[2] = {
       {gen1, 0, 0x0c, 0xcf, false, false, 0, 0, 0},
       {gen1, 0, 0x0c, 0x41, false, false, 0, 0, 0},
   };
-  assert(cq.push_batch(gen1, key_ups, 2, /*drop_scroll_if_full=*/true));
-  assert(cq.count == 2);
+  assert(cq.push_batch(gen1, key_ups, 2, /*teardown=*/true));
+  assert(cq.count == ControlQueue::kNormalCapacity + 2);
+  ControlEvent head_ev{};
+  assert(cq.pop(head_ev) && !head_ev.is_scroll && head_ev.page == 0x0c && head_ev.usage == 0xcd && !head_ev.down);
   int cwakes = 0;
   bool was_last = true;
   assert(cq.detach(gen1, [&] { ++cwakes; }, &was_last));
