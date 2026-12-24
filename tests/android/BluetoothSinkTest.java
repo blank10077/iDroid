@@ -505,6 +505,7 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         serial.accessoryStream();
         new BluetoothSinkTest(true, false).initiate();
         new BluetoothSinkTest(true, false).carPlayDisconnectRace();
+        new BluetoothSinkTest(true, false).responderDisconnectRace();
         System.out.println("BluetoothSinkTest: ok");
     }
 
@@ -547,5 +548,41 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         send(67, 1,0x53,1,0x9c);
         expect(385, 1,0x73,1,0xb6);
         check(replies.isEmpty());
+    }
+
+    private void responderDisconnectRace() throws IOException {
+        // Guest initiates RFCOMM (responder role, client == null) and opens DLCI 2.
+        // If the remote accessory drops immediately before MSC completes, we send
+        // DISC(2) while the guest's 4- or 5-byte MSC command/reply is already in flight.
+        open(67, 3);
+        send(67, 3,0x3f,1,0x1c);
+        expect(324, 3,0x73,1,0xd7);
+        // Before any port opens, an unsolicited MSC must still be rejected.
+        rejects(packet(67, bytes(3,0xef,9, 0xe3,5,11,0x8d, 0x70)));
+        openPort();
+        check(opens == 1);
+        toGuest.disconnected();
+        expect(324, 9,0x53,1,0xd9);
+        check(closes == 1);
+        // In-flight 4-byte and 5-byte MSC commands and late MSC reply arriving during
+        // responder-side DISC(2) teardown must be absorbed cleanly without aborting ACL.
+        send(67, 3,0xef,9, 0xe3,5,11,0x8d, 0x70);
+        expect(324, 1,0xef,9, 0xe1,5,11,0x8d, 0xaa);
+        send(67, 3,0xef,11, 0xe3,7,11,0x8d,0x01, 0x70);
+        expect(324, 1,0xef,11, 0xe1,7,11,0x8d,0x01, 0xaa);
+        send(67, 3,0xef,9, 0xe1,5,11,0x8d, 0x70);
+        // Delayed UA(2) finishes teardown and clears closingPort.
+        send(67, 9,0x73,1,0xf3);
+        check(replies.isEmpty());
+        // After UA(2) completes teardown, unsolicited MSC is rejected again.
+        rejects(packet(67, bytes(3,0xef,9, 0xe3,5,11,0x8d, 0x70)));
+        // A fresh PN + SABM(2) on the same L2CAP channel succeeds cleanly.
+        openPort();
+        check(opens == 2);
+        exchangeStatus();
+        send(67, 3,0xef,9, 0xe1,5,11,0x8d, 0x70);
+        send(67, 11,0x53,1,0xb8);
+        expect(324, 11,0x73,1,0x92);
+        check(closes == 2 && replies.isEmpty());
     }
 }
