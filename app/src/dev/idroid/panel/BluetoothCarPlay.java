@@ -70,7 +70,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         try {
             Session live = activeSession;
             if (live != null) {
-                if (live.isHandoffSpent() && !live.hasAttachedSocket()) live.close();
+                if (live.isHandoffSpent()) live.close();
                 else live.pauseReconnectListener();
             }
             // This callback belongs to this listener, never a successor
@@ -522,9 +522,12 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                     // a replacement socket arrives.
                     return observedSize >= 7 && observedSize <= 16 ? observedSize : 0;
                 } else {
-                    if (socket == null || (reader == null && now >= openBy) || !bonded(socket)) return -1;
+                    BluetoothSocket active = pendingSocket != null && bonded(pendingSocket) ? pendingSocket : socket;
+                    if (active == null || (reader == null && active == socket && now >= openBy) || !bonded(active))
+                        return -1;
                 }
-                int size = observedSize;
+                int size = (pendingSocket != null && bonded(pendingSocket) && (socket == null || !bonded(socket)))
+                        ? pendingObservedSize : observedSize;
                 if (Build.VERSION.SDK_INT >= 37) {
                     EncryptionStatus status = peer.getEncryptionStatus(BluetoothDevice.TRANSPORT_BREDR);
                     if (status == null || status.getAlgorithm() == BluetoothDevice.ENCRYPTION_ALGORITHM_NONE
@@ -550,49 +553,70 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 reattachUntil = 0;
                 sessionIndex = ++openCount;
                 BluetoothHandoff handoff = handoffTarget == null ? null : new BluetoothHandoff(handoffTarget);
+                final boolean[] guestClosed = {false};
+                final boolean[] outboundFailed = {false};
                 reader = new BluetoothRfcomm.Reader(openedSocket.getInputStream(),
                         new BluetoothRfcomm.GuestPort() {
                     @Override public void send(byte[] data) throws IOException {
+                        boolean forwardToGuest;
                         synchronized (stateLock) {
                             if (closed || socket != openedSocket) return;
+                            forwardToGuest = !guestClosed[0];
                         }
-                        toGuest.send(data);
+                        if (forwardToGuest) toGuest.send(data);
                         if (handoff != null && !closed) handoff.accept(data);
                     }
                     @Override public void disconnected() throws IOException {
+                        boolean notifyGuest;
                         synchronized (stateLock) {
                             if (socket != openedSocket) return;
+                            notifyGuest = !guestClosed[0];
+                            guestClosed[0] = true;
                             reader = null;
                             socket = null;
                             if (!closed) reattachUntil = SystemClock.elapsedRealtime() + REATTACH_WINDOW_MS;
                         }
                         release(openedSocket);
-                        toGuest.disconnected();
+                        if (notifyGuest) toGuest.disconnected();
                     }
                 });
                 new Thread(reader, "bt-carplay-read-" + sessionIndex).start();
-            }
-            return new BluetoothRfcomm.Accessory() {
-                @Override public void send(byte[] data) throws IOException {
-                    synchronized (stateLock) {
-                        if (closed || socket != openedSocket) throw new IOException("RFCOMM output closed");
-                    }
-                    openedOutput.write(data);
-                    openedOutput.flush();
-                }
-
-                @Override public void close() {
-                    synchronized (stateLock) {
-                        if (!closed && socket == openedSocket) {
-                            reader = null;
-                            socket = null;
-                            if (reattachUntil == 0)
-                                reattachUntil = SystemClock.elapsedRealtime() + REATTACH_WINDOW_MS;
+                return new BluetoothRfcomm.Accessory() {
+                    @Override public void send(byte[] data) throws IOException {
+                        synchronized (stateLock) {
+                            if (closed || socket != openedSocket || guestClosed[0])
+                                throw new IOException("RFCOMM output closed");
+                        }
+                        try {
+                            openedOutput.write(data);
+                            openedOutput.flush();
+                        } catch (IOException failure) {
+                            synchronized (stateLock) {
+                                if (socket == openedSocket) outboundFailed[0] = true;
+                            }
+                            throw failure;
                         }
                     }
-                    release(openedSocket);
-                }
-            };
+
+                    @Override public void close() {
+                        synchronized (stateLock) {
+                            if (guestClosed[0]) return;
+                            guestClosed[0] = true;
+                            if (!closed && socket == openedSocket) {
+                                // Separate outbound write failure from reader retirement while a
+                                // replacement is already staged: keep the retiring socket open for
+                                // bounded draining into BluetoothHandoff until EOF or pendingRetireAt.
+                                if (outboundFailed[0] && reader != null && pendingSocket != null) return;
+                                reader = null;
+                                socket = null;
+                                if (reattachUntil == 0)
+                                    reattachUntil = SystemClock.elapsedRealtime() + REATTACH_WINDOW_MS;
+                            }
+                        }
+                        release(openedSocket);
+                    }
+                };
+            }
         }
 
         void pump() throws IOException {

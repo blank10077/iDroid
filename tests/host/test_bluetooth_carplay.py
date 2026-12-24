@@ -98,7 +98,7 @@ STUBS = {
         public volatile boolean connected = true;
         public volatile boolean closed;
         public java.io.InputStream in = new java.io.ByteArrayInputStream(new byte[0]);
-        public java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        public java.io.OutputStream out = new java.io.ByteArrayOutputStream();
         public BluetoothSocket(BluetoothDevice d) { this.device = d; }
         public BluetoothDevice getRemoteDevice() { return device; }
         public boolean isConnected() { return connected && !closed; }
@@ -114,9 +114,11 @@ STUBS = {
     "android.bluetooth.BluetoothServerSocket": """
         public final java.util.concurrent.BlockingQueue<BluetoothSocket> queue = new java.util.concurrent.LinkedBlockingQueue<>();
         public volatile boolean closed;
+        public final java.util.concurrent.CountDownLatch acceptEntered = new java.util.concurrent.CountDownLatch(1);
         public volatile java.util.concurrent.CountDownLatch delayCloseGate;
         public volatile java.util.concurrent.CountDownLatch acceptExited;
         public BluetoothSocket accept() throws java.io.IOException {
+            acceptEntered.countDown();
             try {
                 BluetoothSocket s = queue.take();
                 if (closed || s.device == null) {
@@ -517,6 +519,85 @@ public class BluetoothCarPlaySessionTest {
         delayedAcc1.close();
         delayedSession.close();
 
+        // 7b. Failed guest write while a replacement is staged must NOT abandon the retiring
+        // reader's final CarPlayStartSession bytes: keep draining into BluetoothHandoff until EOF
+        // without forwarding to the already-closed GuestPort, then promote the replacement.
+        SystemClock.nowMs = 350_000L;
+        CarPlay.targetCreations = 0;
+        CarPlay.handoffCalls = 0;
+        CarPlay.pendingSession = 0;
+        CarPlay.activeRoute = null;
+        GatedInputStream writeFailIn = new GatedInputStream(new byte[]{0x7f, 0x09});
+        BluetoothSocket writeFailSock1 = new BluetoothSocket(car);
+        writeFailSock1.in = writeFailIn;
+        writeFailSock1.out = new java.io.OutputStream() {
+            @Override public void write(int b) throws IOException {
+                throw new IOException("broken pipe");
+            }
+        };
+        BluetoothCarPlay.Session writeFailSession = new BluetoothCarPlay.Session(act, writeFailSock1, 16);
+        writeFailSession.attachOwner();
+        boolean[] wfGuestClosed = {false};
+        int[] wfGuestBytes = {0};
+        int[] wfGuestDisc = {0};
+        BluetoothRfcomm.Accessory wfAcc1 = writeFailSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) throws IOException {
+                if (wfGuestClosed[0]) throw new IOException("RFCOMM port closed");
+                wfGuestBytes[0] += d.length;
+            }
+            @Override public void disconnected() throws IOException {
+                if (wfGuestClosed[0]) throw new AssertionError("duplicate disconnected after close");
+                ++wfGuestDisc[0];
+            }
+        });
+        check(writeFailIn.readEntered.await(2, TimeUnit.SECONDS), "write-fail retiring reader entered read()");
+        BluetoothSocket writeFailSock2 = new BluetoothSocket(car);
+        writeFailSock2.in = new ByteArrayInputStream(new byte[]{0x55});
+        check(writeFailSession.tryReattach(writeFailSock2, 16), "replacement staged before guest write fails");
+        // Head unit dropped old socket; guest write throws and BluetoothRfcomm closes the accessory.
+        writeFailSock1.connected = false;
+        boolean wfThrew = false;
+        try {
+            wfAcc1.send(new byte[]{0x01, 0x02});
+        } catch (IOException expected) {
+            wfThrew = true;
+            wfGuestClosed[0] = true;
+            wfAcc1.close();
+        }
+        check(wfThrew, "guest write to dead old socket must throw IOException");
+        check(!writeFailSock1.closed && !writeFailSession.consumeReattachNeeded(),
+                "failed guest write with staged replacement must keep retiring reader draining");
+        check(writeFailSession.keySize() >= 0,
+                "staged bonded replacement keeps ACL alive while dead old socket drains");
+        writeFailSession.pump();
+        check(!writeFailSock1.closed && !writeFailSession.consumeReattachNeeded() && CarPlay.handoffCalls == 0,
+                "empty pump after failed write must still wait for retiring reader EOF");
+        // Now deliver the delayed final handoff bytes and EOF.
+        writeFailIn.release.countDown();
+        check(writeFailIn.eofReturned.await(2, TimeUnit.SECONDS), "write-fail retiring reader reached EOF");
+        boolean promoted = false;
+        for (int i = 0; i < 200 && !promoted; ++i) {
+            writeFailSession.pump();
+            promoted = writeFailSession.consumeReattachNeeded();
+            if (!promoted) Thread.sleep(2);
+        }
+        check(promoted, "replacement promotes once retiring reader finishes draining after failed write");
+        check(CarPlay.handoffCalls == 1 && CarPlay.pendingSession == 1,
+                "final CarPlayStartSession bytes must reach BluetoothHandoff despite prior write failure");
+        check(wfGuestBytes[0] == 0 && wfGuestDisc[0] == 0,
+                "closed GuestPort must not receive post-close sends or duplicate disconnect");
+        check(writeFailSock1.closed && !writeFailSock2.closed,
+                "old socket closed at EOF and replacement preserved");
+        byte[] wfGotFrom2 = {0};
+        int[] wfDisc2 = {0};
+        writeFailSession.open(new BluetoothRfcomm.GuestPort() {
+            @Override public void send(byte[] d) { if (d.length > 0) wfGotFrom2[0] = d[0]; }
+            @Override public void disconnected() { ++wfDisc2[0]; }
+        });
+        for (int i = 0; i < 200 && wfDisc2[0] == 0; ++i) { writeFailSession.pump(); Thread.sleep(2); }
+        check(wfGotFrom2[0] == 0x55, "promoted replacement socket delivers data cleanly");
+        writeFailSession.close();
+
         // 8. Bounded retirement for a retiring socket that stays open and never sends EOF.
         SystemClock.nowMs = 400_000L;
         CarPlay.pendingSession = 0;
@@ -676,6 +757,11 @@ public class BluetoothCarPlaySessionTest {
         BluetoothCarPlay freshInquiry = new BluetoothCarPlay(act, new LocalSocket());
         freshInquiry.listen();
         Handler.drain();
+        // Starting the fresh foreground inquiry must retire the settled, spent session
+        // immediately, even while its old RFCOMM socket is still open and before any
+        // replacement socket is offered.
+        check(lingeringSpent.keySize() == -1 && lingeringSock.closed && !lingeringSpent.hasAttachedSocket(),
+                "fresh inquiry must retire spent session with open RFCOMM socket before any socket is offered");
         for (int i = 0; i < 200 && BluetoothLink.adapter.lastServer == null; ++i) Thread.sleep(2);
         BluetoothServerSocket freshSrv = BluetoothLink.adapter.lastServer;
         BluetoothSocket freshSock = new BluetoothSocket(car);
@@ -686,7 +772,6 @@ public class BluetoothCarPlaySessionTest {
         BluetoothCarPlay.Candidate cand = freshInquiry.candidate();
         check(cand != null && cand.socket == freshSock && !freshSock.closed,
                 "fresh inquiry after spent handoff must report selectable candidate instead of reattaching");
-        check(lingeringSpent.keySize() == -1, "spent session is retired when fresh inquiry receives peer");
         byte[] req = new byte[7];
         System.arraycopy(MacAddress.fromString(car.getAddress()).toByteArray(), 0, req, 1, 6);
         int targetsBefore = CarPlay.targetCreations;
@@ -724,6 +809,7 @@ public class BluetoothCarPlaySessionTest {
         CountDownLatch firstExited = new CountDownLatch(1);
         firstSrv.delayCloseGate = gate;
         firstSrv.acceptExited = firstExited;
+        check(firstSrv.acceptEntered.await(2, TimeUnit.SECONDS), "first listener entered accept()");
         raceSession.pauseReconnectListener();
         check(firstSrv.closed, "pause closes first server");
         // Resume immediately while first listener thread is still blocked in its unwind path.
@@ -732,6 +818,7 @@ public class BluetoothCarPlaySessionTest {
         BluetoothServerSocket secondSrv = BluetoothLink.adapter.lastServer;
         check(secondSrv != null && secondSrv != firstSrv && !secondSrv.closed,
                 "successor reconnect listener started cleanly");
+        check(secondSrv.acceptEntered.await(2, TimeUnit.SECONDS), "successor listener entered accept()");
         // Release the retiring first thread so its finally runs AFTER secondSrv is published.
         gate.countDown();
         check(firstExited.await(2, TimeUnit.SECONDS), "first listener thread unwound");
