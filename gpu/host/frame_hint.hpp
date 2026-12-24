@@ -350,9 +350,11 @@ class FrameHint {
     // most of the interval drawing is still work, so it breaks the idle run.
     const int64_t gap = last_report_at_ < 0 ? 0 : now - last_report_at_;
     const bool active = active_interval(gap);
-    const bool resume = gap > kIdleGapNs ||
-        (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs);
-    if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns))
+    const bool recently_boosted = last_boost_at_ >= 0 && now - last_boost_at_ < kTouchBoostThrottleNs;
+    const bool resume = !recently_boosted &&
+        (gap > kIdleGapNs ||
+         (active && sparse_since_ >= 0 && last_report_at_ - sparse_since_ > kIdleGapNs));
+    if (gap <= 0 || active || gap > kIdleGapNs || busy_frame(gap, actual_ns) || recently_boosted)
       sparse_since_ = -1;
     else if (sparse_since_ < 0)
       sparse_since_ = last_report_at_;

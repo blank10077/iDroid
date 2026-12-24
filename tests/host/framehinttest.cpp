@@ -2271,6 +2271,21 @@ void test_touch_boost() {
   hint.boost();
   check(fake.workload_increases.size() == 4 && fake.reports.size() == base_reports + 4,
         "touch boost fires again after 100 ms throttle");
+
+  // Cold idle followed by touch boost and a frame within 100 ms must not double-notify resume.
+  fake.now += 500000000;
+  hint.boost();
+  const size_t after_cold_boost = fake.workload_increases.size();
+  fake.now += 20000000;
+  hint.report(4000000, 8000000);
+  check(fake.workload_increases.size() == after_cold_boost && fake.reports.back() == 4000000,
+        "frame arriving within 100 ms of touch boost suppresses duplicate resume hint");
+
+  // Cold idle without a recent touch boost still triggers the normal resume hint.
+  fake.now += 300000000;
+  hint.report(4000000, 8000000);
+  check(fake.workload_increases.size() == after_cold_boost + 2 && fake.reports.back() == 12000000,
+        "idle resume still fires when no recent touch boost preceded the frame");
 }
 
 int main() {

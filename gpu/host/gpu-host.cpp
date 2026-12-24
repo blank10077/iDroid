@@ -421,13 +421,10 @@ class Host {
 
   // Called from display-link on kDisplayTouchBoost: never take FrameHint::lock_ or run
   // synchronous Binder IPC on the display-link release/on-glass thread. Wake the listener loop
-  // via placement_fd_ so FrameHint::boost() runs off the display-link path.
+  // via placement_fd_ so FrameHint::boost() runs off the display-link path; skip if unavailable
+  // and let the existing frame-based resume hint handle recovery.
   void touch_boost() {
-    if (!g_frame_hint) return;
-    if (placement_fd_ < 0) {
-      frame_hint_.boost();
-      return;
-    }
+    if (!g_frame_hint || placement_fd_ < 0) return;
     touch_boost_pending_.store(true, std::memory_order_release);
     const uint64_t request = 1;
     (void)write(placement_fd_, &request, sizeof request);

@@ -20,6 +20,7 @@ PREBUILT_TESTS="
   credtest
   deviceidtest
   displaygeometrytest
+  displayhinttest
   displayreleasetest
   gpuperftest
   iokittest
@@ -129,6 +130,7 @@ HOST_TESTS="
   displaygatetest
   displayeventstest
   displaygeometrytest
+  displayhinttest
   displayreleasetest
   scalertransfertest
   clipboardrestoretest
@@ -314,6 +316,9 @@ if [ -x "$CXX" ]; then
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     -ffunction-sections -fdata-sections -Wl,--gc-sections \
     tests/host/displaygeometrytest.c -o build/host/displaygeometrytest
+  spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/displayhinttest.c -o build/host/displayhinttest
   spawn "$(dirname "$CXX")/clang" --target=aarch64-linux-android33 -std=gnu11 -O2 -static \
     -ffunction-sections -fdata-sections -Wl,--gc-sections,--wrap=pthread_create \
     tests/host/displayreleasetest.c -o build/host/displayreleasetest

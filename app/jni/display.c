@@ -148,12 +148,45 @@ static _Atomic int64_t g_touch_boost_at;
 static _Atomic int g_touch_boost_pending;
 static int64_t g_hint_target_ns = 8333333LL;  // 120 Hz default until iOS reports its rate (g_lock)
 static int64_t g_hint_applied_ns;             // the target the session was told (listener thread)
-static int64_t g_hint_last_report_ns;         // monotonic time of last ADPF report (listener thread)
-static int64_t g_hint_last_active_ns;         // monotonic time of last touch or active frame stream
-static int g_hint_power_eff = -1;             // -1: unset, 0: performance, 1: power efficiency (listener thread)
 static _Atomic float g_display_rate;          // live presented display refresh rate in Hz (0: unset)
 
-enum { kHintIdleMs = 1500 };
+enum {
+  kHintIdleMs = 1500,
+  kHintActiveGapNs = 50000000LL,  // matches FrameHint::active_interval (<= 50 ms, >= 20 Hz)
+};
+
+struct HintIdlePolicy {
+  int64_t last_active_ns;
+  int64_t last_frame_ns;
+  int power_eff;  // -1: unset, 0: performance, 1: power efficiency
+};
+
+static struct HintIdlePolicy g_hint_idle = {0, 0, -1};
+static int g_wake_fd = -1;
+static pthread_once_t g_wake_once = PTHREAD_ONCE_INIT;
+
+static void init_wake_fd(void) {
+  g_wake_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+}
+
+static int hint_wake_fd(void) {
+  pthread_once(&g_wake_once, init_wake_fd);
+  return g_wake_fd;
+}
+
+static void hint_signal_wake(void) {
+  int wfd = hint_wake_fd();
+  if (wfd >= 0) {
+    uint64_t one = 1;
+    (void)write(wfd, &one, sizeof one);
+  }
+}
+
+static int hint_drain_wake(int wfd) {
+  if (wfd < 0) return 0;
+  uint64_t value = 0;
+  return read(wfd, &value, sizeof value) == (ssize_t)sizeof value;
+}
 
 static int64_t mono_ns(void) {
   struct timespec ts;
@@ -161,9 +194,79 @@ static int64_t mono_ns(void) {
   return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
 
+// Matches FrameHint's cadence policy: continuous animation (<= 50 ms gap, e.g. 30-120 Hz) or
+// an expensive slow frame counts as active; sparse ~100 ms idle Home Screen updates do not.
+static int hint_idle_active_frame(int64_t gap_ns, int64_t work_ns) {
+  if (gap_ns <= 0) return 0;
+  if (gap_ns <= kHintActiveGapNs) return 1;
+  return work_ns > gap_ns / 2 && work_ns < 1000000000LL;
+}
+
+static int hint_idle_on_touch(struct HintIdlePolicy* st, int64_t now) {
+  if (now > st->last_active_ns) st->last_active_ns = now;
+  return 0;
+}
+
+static int hint_idle_on_frame(struct HintIdlePolicy* st, int64_t now, int64_t work_ns) {
+  const int64_t gap = st->last_frame_ns > 0 ? now - st->last_frame_ns : 0;
+  st->last_frame_ns = now;
+  if (hint_idle_active_frame(gap, work_ns)) {
+    if (now > st->last_active_ns) st->last_active_ns = now;
+    return 0;
+  }
+  if (st->power_eff == 0 && st->last_active_ns > 0 &&
+      now - st->last_active_ns >= (int64_t)kHintIdleMs * 1000000LL) {
+    return 1;
+  }
+  return st->power_eff;
+}
+
 static void hint_set_power_eff(int eff) {
-  if (!g_hint_session || !g_hint_prefer_power_eff || g_hint_power_eff == eff) return;
-  if (g_hint_prefer_power_eff(g_hint_session, eff != 0) == 0) g_hint_power_eff = eff;
+  if (!g_hint_session || !g_hint_prefer_power_eff || g_hint_idle.power_eff == eff) return;
+  if (g_hint_prefer_power_eff(g_hint_session, eff != 0) == 0) g_hint_idle.power_eff = eff;
+}
+
+static void hint_consume_touch(int wfd, int64_t now) {
+  const int drained = hint_drain_wake(wfd);
+  const int pending = atomic_exchange_explicit(&g_touch_boost_pending, 0, memory_order_acq_rel);
+  if (drained || pending) {
+    hint_idle_on_touch(&g_hint_idle, now);
+    hint_set_power_eff(0);
+  }
+}
+
+// Wait for the next display-link packet while transitioning ADPF to power-efficiency mode
+// after kHintIdleMs of inactivity. While in power-efficiency mode, block with infinite
+// timeout on both the display socket and the local touch-wake eventfd so ACTION_DOWN restores
+// performance mode immediately before the first frame of a drag is processed.
+static void hint_wait_for_packet(int fd, int wfd, int64_t (*clock_fn)(void)) {
+  if (!g_hint_session || !g_hint_prefer_power_eff) return;
+  for (;;) {
+    const int64_t now = clock_fn();
+    hint_consume_touch(wfd, now);
+    int timeout_ms = -1;
+    if (g_hint_idle.power_eff == 0) {
+      const int64_t touch_at = atomic_load_explicit(&g_touch_boost_at, memory_order_acquire);
+      const int64_t active_at =
+          touch_at > g_hint_idle.last_active_ns ? touch_at : g_hint_idle.last_active_ns;
+      const int64_t rem_ns = active_at + (int64_t)kHintIdleMs * 1000000LL - now;
+      if (rem_ns <= 0) {
+        hint_set_power_eff(1);
+      } else {
+        timeout_ms = (int)((rem_ns + 999999LL) / 1000000LL);
+        if (timeout_ms < 1) timeout_ms = 1;
+      }
+    }
+    struct pollfd pfds[2] = {{fd, POLLIN, 0}, {wfd, POLLIN, 0}};
+    nfds_t nfds = wfd >= 0 ? 2 : 1;
+    int ready = poll(pfds, nfds, timeout_ms);
+    if (ready < 0 && errno == EINTR) continue;
+    if (ready < 0) break;
+    if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+      hint_consume_touch(wfd, clock_fn());
+    }
+    if (pfds[0].revents != 0) break;
+  }
 }
 
 static void hint_init_for_tid(int32_t tid) {
@@ -190,8 +293,7 @@ static void hint_init_for_tid(int32_t tid) {
   g_hint_session = g_hint_create(mgr, &tid, 1, initial);
   if (g_hint_session) {
     g_hint_applied_ns = initial;
-    g_hint_power_eff = -1;
-    g_hint_last_active_ns = mono_ns();
+    g_hint_idle = (struct HintIdlePolicy){.last_active_ns = mono_ns(), .last_frame_ns = 0, .power_eff = -1};
     hint_set_power_eff(0);
     LOGI("display link: ADPF hint session active (target %lld ns)", (long long)initial);
   } else {
@@ -1097,26 +1199,7 @@ static void serve(int fd) {
   uint32_t timed_seq = 0;
   int64_t timed_ns = 0;
   for (;;) {
-    // Switch ADPF to power-efficiency mode once the display has been idle for kHintIdleMs
-    // without touch or continuous frames, then block directly on recvmsg with zero polling.
-    if (g_hint_session && g_hint_prefer_power_eff && g_hint_power_eff == 0) {
-      for (;;) {
-        const int64_t now = mono_ns();
-        const int64_t touch_at = atomic_load_explicit(&g_touch_boost_at, memory_order_acquire);
-        const int64_t active_at = touch_at > g_hint_last_active_ns ? touch_at : g_hint_last_active_ns;
-        const int64_t rem_ns = active_at + (int64_t)kHintIdleMs * 1000000LL - now;
-        if (rem_ns <= 0) {
-          hint_set_power_eff(1);
-          break;
-        }
-        int wait_ms = (int)((rem_ns + 999999LL) / 1000000LL);
-        if (wait_ms < 1) wait_ms = 1;
-        struct pollfd pfd = {fd, POLLIN, 0};
-        int ready = poll(&pfd, 1, wait_ms);
-        if (ready < 0 && errno == EINTR) continue;
-        if (ready != 0) break;
-      }
-    }
+    hint_wait_for_packet(fd, hint_wake_fd(), mono_ns);
     struct DisplayPacket p;
     _Alignas(struct cmsghdr) char control[CMSG_SPACE(sizeof(int) * 4)];
     struct iovec iov = {&p, sizeof p};
@@ -1241,15 +1324,9 @@ static void serve(int fd) {
         const int64_t dt = now - t0;
         if (dt > 0) {
           if (had_frame) {
-            const int touched = atomic_exchange_explicit(&g_touch_boost_pending, 0, memory_order_acq_rel);
-            const int64_t touch_at = atomic_load_explicit(&g_touch_boost_at, memory_order_acquire);
-            const int recent_touch = touched || (touch_at > 0 && now - touch_at < (int64_t)kHintIdleMs * 1000000LL);
-            const int active_flow = g_hint_last_report_ns > 0 && (now - g_hint_last_report_ns) <= 250000000LL;
-            if (recent_touch || active_flow) {
-              g_hint_last_active_ns = now;
-              hint_set_power_eff(0);
-            }
-            g_hint_last_report_ns = now;
+            hint_consume_touch(hint_wake_fd(), now);
+            const int want_eff = hint_idle_on_frame(&g_hint_idle, now, dt);
+            if (want_eff == 0 || want_eff == 1) hint_set_power_eff(want_eff);
           }
           g_hint_report_work(g_hint_session, dt);
         }
@@ -1532,6 +1609,7 @@ JNIEXPORT void JNICALL Java_dev_idroid_panel_DisplayLink_onPress(JNIEnv* env, jc
                                                memory_order_acq_rel, memory_order_relaxed))
     return;
   atomic_store_explicit(&g_touch_boost_pending, 1, memory_order_release);
+  hint_signal_wake();
   pthread_mutex_lock(&g_client_lock);
   if (g_client >= 0) {
     struct DisplayPacket p = {kDisplayTouchBoost, 0, 0, 0, 0};
