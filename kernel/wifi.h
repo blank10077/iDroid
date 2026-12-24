@@ -60,7 +60,8 @@ struct CarPlayLink {
   bool operator==(const CarPlayLink&) const = default;
 };
 
-// Only the AirPlay sender and its mDNS discovery see this additional address.
+// Only CarPlay media/audio daemons (airplayd, mediaserverd, audiomxd),
+// mDNSResponder, configd and wifid see this additional address.
 // A scoped, local-only access point must never replace Android's default route.
 CarPlayLink carplay_link();
 void set_bind_socket_path(const char* wifi_path);

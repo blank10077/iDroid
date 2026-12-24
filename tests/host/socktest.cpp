@@ -55,6 +55,11 @@
 
 static std::atomic<bool> intercept_aux_mdns_send{false};
 static std::atomic<int> aux_mdns_intercepted{0};
+static std::atomic<uint32_t> intercept_aux_peer_ip{0};
+static std::atomic<int> aux_unicast_intercepted{0};
+static std::atomic<uint16_t> last_aux_unicast_src_port{0};
+static std::atomic<uint16_t> last_aux_unicast_dst_port{0};
+static std::atomic<int> last_aux_unicast_ttl{-1};
 static std::atomic<uint32_t> hidden_ifaddr_ip{0};
 
 extern "C" ssize_t __real_sendmsg(int, const struct msghdr*, int);
@@ -62,18 +67,42 @@ extern "C" ssize_t __wrap_sendmsg(int fd, const struct msghdr* msg, int flags) {
   if (intercept_aux_mdns_send.load(std::memory_order_acquire) && msg) {
     sockaddr_storage ss{};
     socklen_t slen = sizeof ss;
+    const uint32_t peer_ip = intercept_aux_peer_ip.load(std::memory_order_acquire);
     bool is_mdns_mcast = false;
+    bool is_peer_unicast = false;
+    uint16_t dst_port = 0;
     if (msg->msg_name && msg->msg_namelen >= sizeof(sockaddr_in)) {
       const auto* in = reinterpret_cast<const sockaddr_in*>(msg->msg_name);
-      is_mdns_mcast = (in->sin_family == AF_INET && in->sin_port == htons(5353) &&
-                       in->sin_addr.s_addr == htonl(0xe00000fb));
+      if (in->sin_family == AF_INET) {
+        is_mdns_mcast = (in->sin_port == htons(5353) && in->sin_addr.s_addr == htonl(0xe00000fb));
+        if (peer_ip != 0 && in->sin_addr.s_addr == peer_ip) {
+          is_peer_unicast = true;
+          dst_port = in->sin_port;
+        }
+      }
     } else if (!msg->msg_name && getpeername(fd, reinterpret_cast<sockaddr*>(&ss), &slen) == 0 &&
                ss.ss_family == AF_INET) {
       const auto* in = reinterpret_cast<const sockaddr_in*>(&ss);
       is_mdns_mcast = (in->sin_port == htons(5353) && in->sin_addr.s_addr == htonl(0xe00000fb));
     }
-    if (is_mdns_mcast) {
-      aux_mdns_intercepted.fetch_add(1, std::memory_order_acq_rel);
+    if (is_mdns_mcast || is_peer_unicast) {
+      if (is_mdns_mcast) {
+        aux_mdns_intercepted.fetch_add(1, std::memory_order_acq_rel);
+      } else {
+        sockaddr_in local{};
+        socklen_t llen = sizeof local;
+        uint16_t sport = 0;
+        if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &llen) == 0 &&
+            local.sin_family == AF_INET)
+          sport = local.sin_port;
+        int ttl = -1;
+        socklen_t tlen = sizeof ttl;
+        (void)getsockopt(fd, IPPROTO_IP, IP_TTL, &ttl, &tlen);
+        last_aux_unicast_src_port.store(sport, std::memory_order_release);
+        last_aux_unicast_dst_port.store(dst_port, std::memory_order_release);
+        last_aux_unicast_ttl.store(ttl, std::memory_order_release);
+        aux_unicast_intercepted.fetch_add(1, std::memory_order_acq_rel);
+      }
       ssize_t total = 0;
       for (size_t i = 0; i < static_cast<size_t>(msg->msg_iovlen); ++i)
         total += static_cast<ssize_t>(msg->msg_iov[i].iov_len);
@@ -715,6 +744,132 @@ static void carplay_callbacks() {
       check("mDNS auxiliary sends intercepted locally without host multicast egress",
             aux_mdns_intercepted.load(std::memory_order_acquire) >= 3);
       trap::necp_reset(trap::NecpReset::Exec);
+
+      // Verify NecpReset::Spawn also closes an in-flight auxiliary socket paused during
+      // setup (inside bind_carplay_socket) BEFORE it is published to g_carplay_mdns.
+      {
+        wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 11};
+        wifi::bind_result = wifi::BindResult::kConfirmed;
+        static int setup_ready[2] = {-1, -1};
+        static int setup_go[2] = {-1, -1};
+        bool sp_ok = (pipe(setup_ready) == 0 && pipe(setup_go) == 0);
+        check("Spawn pre-publish setup pipes created", sp_ok);
+        if (sp_ok) {
+          auto base_setup = snapshot_fds();
+          wifi::on_bind_hook = [] {
+            char sig = 'B';
+            (void)write(setup_ready[1], &sig, 1);
+            char go = 0;
+            (void)read(setup_go[0], &go, 1);
+          };
+          std::thread setup_sender([&] {
+            (void)call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+          });
+          char sig = 0;
+          bool paused = readable(setup_ready[0], 3000) &&
+                        read(setup_ready[0], &sig, 1) == 1 && sig == 'B';
+          check("sender paused during pre-publish auxiliary socket setup", paused);
+          int in_flight_fd = find_new_fd(base_setup);
+          check("located unpublished in-flight auxiliary fd", in_flight_fd >= 0);
+          trap::necp_before_fork();
+          pid_t child = fork();
+          trap::necp_after_fork();
+          if (child == 0) {
+            bool open_before = in_flight_fd >= 0 && fcntl(in_flight_fd, F_GETFD) >= 0;
+            trap::necp_reset(trap::NecpReset::Spawn);
+            bool closed_after = in_flight_fd >= 0 && fcntl(in_flight_fd, F_GETFD) < 0 && errno == EBADF;
+            _exit((open_before && closed_after) ? 0 : 1);
+          }
+          int status = 0;
+          check("NecpReset::Spawn closes unpublished in-flight auxiliary socket",
+                child > 0 && waitpid(child, &status, 0) == child &&
+                WIFEXITED(status) && WEXITSTATUS(status) == 0);
+          char go = 'G';
+          (void)write(setup_go[1], &go, 1);
+          setup_sender.join();
+          wifi::on_bind_hook = nullptr;
+          close(setup_ready[0]);
+          close(setup_ready[1]);
+          close(setup_go[0]);
+          close(setup_go[1]);
+          trap::necp_reset(trap::NecpReset::Exec);
+        }
+      }
+
+      // Unicast classification & TTL:
+      // 1) An ordinary DNS query from an ephemeral UDP port to peer:53 must NOT be
+      //    redirected to the CarPlay UDP 5353 auxiliary sender or bound on CarPlay.
+      // 2) A unicast mDNS reply to peer:5353 uses the UDP 5353 auxiliary sender with TTL 255.
+      // 3) A legacy unicast mDNS reply from a socket bound to UDP 5353 to peer:54321 uses the
+      //    UDP 5353 auxiliary sender and preserves explicit Darwin IP_TTL control data.
+      {
+        const uint32_t peer_ip = htonl(ntohl(real_ip) ^ 1u);
+        wifi::active = {real_ip, real_mask, peer_ip, 10, 12};
+        wifi::bind_result = wifi::BindResult::kConfirmed;
+        intercept_aux_peer_ip.store(peer_ip, std::memory_order_release);
+
+        int dns_q = open(SOCK_DGRAM);
+        darwin_in(kAddr, htons(53), peer_ip);
+        struct Header {
+          uint64_t name;
+          uint32_t name_len, pad0;
+          iovec* iov;
+          int32_t count, pad1;
+          uint64_t control;
+          uint32_t control_len, flags;
+        };
+        auto send_via = [&](int sock, uint16_t dport_be, int explicit_ttl) {
+          darwin_in(kAddr, dport_be, peer_ip);
+          *P<iovec>(kPeer) = {gmem + kData, 1};
+          if (explicit_ttl > 0) {
+            const uint32_t cmsg[] = {16, IPPROTO_IP, 4 /* Darwin IP_TTL */,
+                                     static_cast<uint32_t>(explicit_ttl)};
+            memcpy(gmem + kData + 16, cmsg, sizeof cmsg);
+            *P<Header>(kLen) = {G(kAddr), 16, 0, P<iovec>(kPeer), 1, 0, G(kData + 16), sizeof cmsg, 0};
+          } else {
+            *P<Header>(kLen) = {G(kAddr), 16, 0, P<iovec>(kPeer), 1, 0, 0, 0, 0};
+          }
+          return call(B_sendmsg, {uint64_t(sock), G(kLen), 0});
+        };
+
+        const int binds_before_dns = wifi::binds;
+        const int ucast_before_dns = aux_unicast_intercepted.load(std::memory_order_acquire);
+        auto r_dns = send_via(dns_q, htons(53), 0);
+        check("ordinary DNS query to overlapping peer:53 bypasses CarPlay mDNS auxiliary sender",
+              !r_dns.err && wifi::binds == binds_before_dns &&
+              aux_unicast_intercepted.load(std::memory_order_acquire) == ucast_before_dns + 1 &&
+              last_aux_unicast_src_port.load(std::memory_order_acquire) != htons(5353) &&
+              last_aux_unicast_dst_port.load(std::memory_order_acquire) == htons(53));
+
+        const int binds_before_qu = wifi::binds;
+        auto r_qu = send_via(dns_q, htons(5353), 0);
+        check("unicast mDNS to peer:5353 uses UDP 5353 auxiliary sender with RFC 6762 TTL 255",
+              !r_qu.err && wifi::binds == binds_before_qu + 1 &&
+              last_aux_unicast_src_port.load(std::memory_order_acquire) == htons(5353) &&
+              last_aux_unicast_dst_port.load(std::memory_order_acquire) == htons(5353) &&
+              last_aux_unicast_ttl.load(std::memory_order_acquire) == 255);
+        close_socket(dns_q);
+
+        int m5353 = open(SOCK_DGRAM);
+        int one = 1;
+        (void)setsockopt(m5353, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+        (void)setsockopt(m5353, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
+        sockaddr_in bind5353{};
+        bind5353.sin_family = AF_INET;
+        bind5353.sin_addr.s_addr = real_ip;
+        bind5353.sin_port = htons(5353);
+        if (bind(m5353, reinterpret_cast<sockaddr*>(&bind5353), sizeof bind5353) == 0) {
+          const int binds_before_legacy = wifi::binds;
+          auto r_legacy = send_via(m5353, htons(54321), 128);
+          check("legacy unicast mDNS reply from UDP 5353 uses auxiliary sender and preserves IP_TTL",
+                !r_legacy.err && wifi::binds == binds_before_legacy + 1 &&
+                last_aux_unicast_src_port.load(std::memory_order_acquire) == htons(5353) &&
+                last_aux_unicast_dst_port.load(std::memory_order_acquire) == htons(54321) &&
+                last_aux_unicast_ttl.load(std::memory_order_acquire) == 128);
+        }
+        close_socket(m5353);
+        intercept_aux_peer_ip.store(0, std::memory_order_release);
+      }
     }
     intercept_aux_mdns_send.store(false, std::memory_order_release);
     if (blocker >= 0) close(blocker);

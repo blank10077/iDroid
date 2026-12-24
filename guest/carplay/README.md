@@ -50,8 +50,10 @@ Galaxy S25+ running Android 16 with a Xiaomi TV receiver. The reverse
 RFCOMM role was exercised on a Pixel 6 running Android 17 with DiPlay
 0.2.23 as the receiver, including Android's Wi-Fi prompt. The prompt
 can take longer to list the receiver's network than the receiver waits.
-Factory automotive receivers and wireless audio routing have not been
-verified.
+Bonjour discovery, AirPlay callbacks, display streaming and wireless
+audio routing were also exercised on a Samsung Galaxy S25+ running
+Android 16 with a 2020 BMW X3 factory Wireless CarPlay head unit;
+IPv6-only receivers and Android 17 factory head units remain unverified.
 
 ## Build and plug-in loading
 
