@@ -1092,7 +1092,7 @@ static bool is_carplay_config_daemon(const char* exe) {
 }
 
 bool control_plane() {
-  if (!enabled()) return false;
+  if (!g_carplay || !enabled()) return false;
   return !strcmp(g_exe_path, "/usr/sbin/wifid") ||
          !strcmp(g_exe_path, "/usr/libexec/configd") ||
          !strcmp(g_exe_path, "/usr/libexec/airplayd") ||

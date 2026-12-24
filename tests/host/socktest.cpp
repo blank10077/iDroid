@@ -431,18 +431,90 @@ static void carplay_callbacks() {
     check("audio daemon callback listen", !call(B_listen, {uint64_t(cb), 1}).err);
     sockaddr_in local{};
     socklen_t llen = sizeof local;
-    if (!getsockname(cb, reinterpret_cast<sockaddr*>(&local), &llen)) {
-      int p = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-      bool started = !connect(p, reinterpret_cast<sockaddr*>(&local), llen) || errno == EINPROGRESS;
-      if (started && readable(cb, 1000)) {
-        wifi::active.peer = htonl(0x7f000002);
-        check("audio daemon refuses callback from unrelated peer",
-              call(B_accept, {uint64_t(cb), 0, 0}).err == darwin::err(ECONNABORTED));
-        wifi::active.peer = ip;
-      }
-      close(p);
-    }
+    check("audio daemon callback getsockname",
+          !getsockname(cb, reinterpret_cast<sockaddr*>(&local), &llen));
+    int p_ok = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    bool started_ok = p_ok >= 0 && (!connect(p_ok, reinterpret_cast<sockaddr*>(&local), llen) || errno == EINPROGRESS);
+    check("audio daemon accepts negotiated callback", started_ok && readable(cb, 1000));
+    auto accepted = call(B_accept, {uint64_t(cb), 0, 0});
+    check("audio daemon accept succeeds for negotiated peer", !accepted.err);
+    if (!accepted.err) close_socket(static_cast<int>(accepted.v0));
+    if (p_ok >= 0) close(p_ok);
+
+    int p_bad = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    bool started_bad = p_bad >= 0 && (!connect(p_bad, reinterpret_cast<sockaddr*>(&local), llen) || errno == EINPROGRESS);
+    check("audio daemon unrelated callback arrives", started_bad && readable(cb, 1000));
+    wifi::active.peer = htonl(0x7f000002);
+    check("audio daemon refuses callback from unrelated peer",
+          call(B_accept, {uint64_t(cb), 0, 0}).err == darwin::err(ECONNABORTED));
+    wifi::active.peer = ip;
+    if (p_bad >= 0) close(p_bad);
     close_socket(cb);
+  }
+
+  // Auxiliary CarPlay mDNS sender: refuse ephemeral-port fallback when UDP 5353 is busy,
+  // bind UDP 5353 when free, and explicitly close the cached private fd on guest Exec.
+  uint32_t real_ip = 0, real_mask = htonl(0xffffff00);
+  ifaddrs* ifs = nullptr;
+  if (getifaddrs(&ifs) == 0 && ifs) {
+    for (ifaddrs* it = ifs; it; it = it->ifa_next) {
+      if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
+          (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
+        continue;
+      if (it->ifa_addr->sa_family == AF_INET) {
+        real_ip = reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr;
+        if (it->ifa_netmask && it->ifa_netmask->sa_family == AF_INET)
+          real_mask = reinterpret_cast<sockaddr_in*>(it->ifa_netmask)->sin_addr.s_addr;
+        break;
+      }
+    }
+    freeifaddrs(ifs);
+  }
+  if (real_ip != 0) {
+    auto find_private_fd = [](const std::vector<int>& baseline) -> int {
+      for (int fd = 2000; fd < 2064; ++fd) {
+        if (fcntl(fd, F_GETFD) >= 0 &&
+            std::find(baseline.begin(), baseline.end(), fd) == baseline.end())
+          return fd;
+      }
+      return -1;
+    };
+    std::vector<int> base_fds;
+    for (int fd = 2000; fd < 2064; ++fd) {
+      if (fcntl(fd, F_GETFD) >= 0) base_fds.push_back(fd);
+    }
+    strcpy(g_exe_path, "/usr/sbin/mDNSResponder");
+    wifi::active = {real_ip, real_mask, htonl(ntohl(real_ip) ^ 1u), 10, 5};
+    wifi::bind_result = wifi::BindResult::kConfirmed;
+    int m = open(SOCK_DGRAM);
+    darwin_in(kAddr, htons(5353), htonl(0xe00000fb));
+    // Hold UDP 5353 exclusively (without SO_REUSEPORT) so bind(5353) must fail.
+    int blocker = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    sockaddr_in baddr{};
+    baddr.sin_family = AF_INET;
+    baddr.sin_addr.s_addr = real_ip;
+    baddr.sin_port = htons(5353);
+    if (blocker >= 0 && bind(blocker, reinterpret_cast<sockaddr*>(&baddr), sizeof baddr) == 0) {
+      (void)call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      check("mDNS auxiliary sender does not cache ephemeral-port socket when 5353 is busy",
+            find_private_fd(base_fds) < 0);
+      close(blocker);
+      blocker = -1;
+      // Now that 5353 is free, send again and confirm the auxiliary socket binds 5353
+      // and is explicitly closed by NecpReset::Exec.
+      (void)call(B_sendto, {uint64_t(m), G(kData), 1, 0, G(kAddr), 16});
+      int aux_fd = find_private_fd(base_fds);
+      sockaddr_in bound{};
+      socklen_t blen = sizeof bound;
+      check("mDNS auxiliary sender binds UDP 5353 on CarPlay address",
+            aux_fd >= 2000 && !getsockname(aux_fd, reinterpret_cast<sockaddr*>(&bound), &blen) &&
+            bound.sin_port == htons(5353) && bound.sin_addr.s_addr == real_ip);
+      trap::necp_reset(trap::NecpReset::Exec);
+      check("guest Exec explicitly closes cached mDNS auxiliary fd",
+            aux_fd >= 2000 && fcntl(aux_fd, F_GETFD) < 0 && errno == EBADF);
+    }
+    if (blocker >= 0) close(blocker);
+    close_socket(m);
   }
 
   // ServerSocketPairOpen: an IPv6 V6ONLY ephemeral bind stays off the CarPlay link,

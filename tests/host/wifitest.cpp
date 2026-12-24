@@ -962,8 +962,9 @@ void test_carplay() {
   check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
         "configd observes CarPlay IPv4 for SCDynamicStore updates");
   strcpy(g_exe_path, "/usr/sbin/wifid");
-  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
-        "wifid observes CarPlay IPv4");
+  check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder &&
+            wifi::control_plane(),
+        "wifid observes CarPlay IPv4 and control-plane media when CarPlay is enabled");
   strcpy(g_exe_path, "/usr/sbin/mediaserverd");
   check(wifi::carplay_link().local == r.ipv4_addr && !wifi::carplay_link().mdns_responder,
         "mediaserverd observes CarPlay IPv4 for wireless audio routing");
@@ -1048,6 +1049,8 @@ void test_carplay() {
   check(!wifi::carplay_link(), "panel reconnect waits for a new report");
   wifi::set_client_connected(false);
   g_carplay = false;
+  strcpy(g_exe_path, "/usr/sbin/wifid");
+  check(!wifi::control_plane(), "control_plane stays off when CarPlay is disabled");
   g_exe_path[0] = 0;
 }
 

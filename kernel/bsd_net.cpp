@@ -2508,11 +2508,21 @@ int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
 // lookup can never match an incoming peer packet onto it, leaving mDNSResponder's own
 // sockets intact for reception and post-CarPlay traffic. Unicast QU replies are restricted
 // strictly to the negotiated single IPv4 peer.
-struct CarPlayMdnsSender {
+struct OwnedCarPlayMdnsFd {
+  std::atomic<int> fd{-1};
   uint32_t epoch = 0;
-  int fd4 = -1;
+
+  OwnedCarPlayMdnsFd(int f, uint32_t e) : fd(f), epoch(e) {}
+  ~OwnedCarPlayMdnsFd() { close_now(); }
+  OwnedCarPlayMdnsFd(const OwnedCarPlayMdnsFd&) = delete;
+  OwnedCarPlayMdnsFd& operator=(const OwnedCarPlayMdnsFd&) = delete;
+
+  void close_now() {
+    int f = fd.exchange(-1, std::memory_order_acq_rel);
+    if (f >= 0) close(f);
+  }
 };
-CarPlayMdnsSender g_carplay_mdns{};
+std::shared_ptr<OwnedCarPlayMdnsFd> g_carplay_mdns;  // g_meta_lock
 std::atomic<bool> g_carplay_mdns_active{false};
 
 int move_to_private_fd(int fd) {
@@ -2525,15 +2535,17 @@ int move_to_private_fd(int fd) {
   return fd;
 }
 
-void reset_carplay_mdns(bool close_fds) {
-  int old4 = -1;
+void reset_carplay_mdns(bool force_close = false) {
+  std::shared_ptr<OwnedCarPlayMdnsFd> old;
   {
     std::lock_guard<std::mutex> lock(g_meta_lock);
-    old4 = g_carplay_mdns.fd4;
-    g_carplay_mdns = {};
+    old = std::move(g_carplay_mdns);
     g_carplay_mdns_active.store(false, std::memory_order_release);
   }
-  if (close_fds && old4 >= 0) close(old4);
+  // On fork, another parent thread may have held a shared_ptr copy that no
+  // longer exists in the child, so close the inherited fd explicitly. On normal
+  // teardown/exec, dropping `old` closes the fd once any in-flight send returns.
+  if (force_close && old) old->close_now();
 }
 
 bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& control,
@@ -2541,7 +2553,7 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   if (strcmp(g_exe_path, "/usr/sbin/mDNSResponder") != 0) return false;
   const auto link = wifi::carplay_link();
   if (!link) {
-    if (g_carplay_mdns_active.load(std::memory_order_acquire)) reset_carplay_mdns(true);
+    if (g_carplay_mdns_active.load(std::memory_order_acquire)) reset_carplay_mdns();
     return false;
   }
   const int display = static_cast<int>(default_host_ifindex());
@@ -2570,24 +2582,24 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
     }
   }
 
-  // Rotate cached sender on epoch transition.
-  int stale4 = -1;
-  int cached_fd = -1;
+  // Rotate cached sender on epoch transition and pin the active socket via shared_ptr
+  // so a concurrent disconnect or rotation cannot close or reuse the fd during sendmsg.
+  std::shared_ptr<OwnedCarPlayMdnsFd> stale;
+  std::shared_ptr<OwnedCarPlayMdnsFd> held;
   {
     std::lock_guard<std::mutex> lock(g_meta_lock);
-    if (g_carplay_mdns.epoch != link.epoch) {
-      stale4 = g_carplay_mdns.fd4;
-      g_carplay_mdns = {};
-      g_carplay_mdns.epoch = link.epoch;
-      g_carplay_mdns_active.store(true, std::memory_order_release);
+    if (g_carplay_mdns && g_carplay_mdns->epoch != link.epoch) {
+      stale = std::move(g_carplay_mdns);
+      g_carplay_mdns_active.store(false, std::memory_order_release);
     }
-    if (is_mcast) cached_fd = g_carplay_mdns.fd4;
+    if (is_mcast && g_carplay_mdns && g_carplay_mdns->epoch == link.epoch) {
+      held = g_carplay_mdns;
+    }
   }
-  if (stale4 >= 0) close(stale4);
+  stale.reset();
 
   if (is_mcast) {
-    int send_fd = cached_fd;
-    if (send_fd < 0) {
+    if (!held) {
       int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
       if (s < 0) return false;
       int one = 1;
@@ -2601,9 +2613,11 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       local.sin_family = AF_INET;
       local.sin_addr.s_addr = link.local;
       local.sin_port = htons(5353);
+      // RFC 6762 requires mDNS packets to originate from UDP 5353; never fall
+      // back to an ephemeral port. Fall back to the responder's own socket instead.
       if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
-        local.sin_port = 0;
-        (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
+        close(s);
+        return false;
       }
       ip_mreqn mr{};
       mr.imr_address.s_addr = link.local;
@@ -2621,24 +2635,29 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
         return false;
       }
       s = move_to_private_fd(s);
-      int dup_close = -1;
+      auto created = std::make_shared<OwnedCarPlayMdnsFd>(s, link.epoch);
+      std::shared_ptr<OwnedCarPlayMdnsFd> replaced;
       {
         std::lock_guard<std::mutex> lock(g_meta_lock);
-        if (g_carplay_mdns.epoch == link.epoch) {
-          if (g_carplay_mdns.fd4 < 0) {
-            g_carplay_mdns.fd4 = s;
-            send_fd = s;
+        const auto current = wifi::carplay_link();
+        if (current && current.epoch == link.epoch) {
+          if (!g_carplay_mdns || g_carplay_mdns->epoch != link.epoch) {
+            replaced = std::move(g_carplay_mdns);
+            g_carplay_mdns = created;
+            g_carplay_mdns_active.store(true, std::memory_order_release);
+            held = created;
           } else {
-            dup_close = s;
-            send_fd = g_carplay_mdns.fd4;
+            held = g_carplay_mdns;
           }
-        } else {
-          dup_close = s;
         }
       }
-      if (dup_close >= 0) close(dup_close);
-      if (send_fd < 0) return false;
+      replaced.reset();
+      if (!held) return false;
     }
+    const auto active = wifi::carplay_link();
+    if (!active || active.epoch != link.epoch) return false;
+    const int send_fd = held->fd.load(std::memory_order_acquire);
+    if (send_fd < 0) return false;
     msghdr aux_msg{};
     aux_msg.msg_iov = iov;
     aux_msg.msg_iovlen = iovcnt;
@@ -2666,8 +2685,13 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   local.sin_addr.s_addr = link.local;
   local.sin_port = htons(5353);
   if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
-    local.sin_port = 0;
-    (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
+    close(s);
+    return false;
+  }
+  const auto active = wifi::carplay_link();
+  if (!active || active.epoch != link.epoch) {
+    close(s);
+    return false;
   }
   sockaddr_storage target = dst.storage;
   msghdr umsg{};
@@ -5166,10 +5190,11 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
   if (how != NecpReset::Exec) {
-    if (how == NecpReset::Fork) reset_carplay_mdns(true);
+    if (how == NecpReset::Fork) reset_carplay_mdns(/*force_close=*/true);
     for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
-    reset_carplay_mdns(false);  // SOCK_CLOEXEC already closed any auxiliary fds on exec
+    // Guest exec replaces the image in the same Linux process (SOCK_CLOEXEC never fires).
+    reset_carplay_mdns(/*force_close=*/false);
     {
       std::lock_guard<std::mutex> lock(g_meta_lock);
       for (auto& slot : g_carplay_paired_ports) slot = {};
