@@ -12,6 +12,7 @@ import android.location.LocationManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.nio.ByteBuffer;
@@ -38,11 +39,20 @@ final class LocationLink {
     private static final String ASKED = "location-asked";  // the "panel" preferences' key
     private static final String WIFI_ASKED = "wifi-location-asked";
 
+    private static Context activeApp;
     private static LocationListener listener;
     private static boolean carPlayNavActive;
     private static long lastPreciseFixNs;
 
     private LocationLink() {}
+
+    /**
+     * Clamps future-dated fix timestamps against the current monotonic boot clock, matching
+     * kernel/sensors.cpp so a bogus future timestamp cannot freeze the filter window.
+     */
+    static long clampFixTimeNs(long fixTimeNs, long nowNs) {
+        return (nowNs > 0 && fixTimeNs > nowNs) ? nowNs : fixTimeNs;
+    }
 
     /**
      * Rejects out-of-order older fixes (e.g. delayed Fused callbacks arriving behind a newer GNSS
@@ -155,17 +165,29 @@ final class LocationLink {
             Log.w(TAG, "no location updates", e);
         }
         if (any) {
+            activeApp = app;
             listener = l;
             carPlayNavActive = carPlayNav;
         }
     }
 
+    /** Reconciles providers immediately when CarPlay publishes or clears its route. */
+    static synchronized void onCarPlayRouteChanged() {
+        if (listener == null || activeApp == null) return;
+        reconcileProvidersLocked(activeApp);
+    }
+
     private static synchronized void syncProviders(Context app, LocationListener current) {
         if (listener != current) return;
+        reconcileProvidersLocked(app);
+    }
+
+    private static void reconcileProvidersLocked(Context app) {
         boolean wantCarPlayNav = carPlayNavigationActive(app);
         if (wantCarPlayNav == carPlayNavActive) return;
         LocationManager lm = app.getSystemService(LocationManager.class);
         if (lm != null) lm.removeUpdates(listener);
+        activeApp = null;
         listener = null;
         carPlayNavActive = false;
         startInternal(app, wantCarPlayNav, false);
@@ -175,6 +197,7 @@ final class LocationLink {
         if (listener == null) return;
         LocationManager lm = c.getApplicationContext().getSystemService(LocationManager.class);
         if (lm != null) lm.removeUpdates(listener);
+        activeApp = null;
         listener = null;
         carPlayNavActive = false;
         lastPreciseFixNs = 0;
@@ -182,7 +205,7 @@ final class LocationLink {
 
     private static void send(Context app, Location loc) {
         if (loc == null) return;
-        long fixNs = loc.getElapsedRealtimeNanos();
+        long fixNs = clampFixTimeNs(loc.getElapsedRealtimeNanos(), SystemClock.elapsedRealtimeNanos());
         boolean hasAcc = loc.hasAccuracy() && loc.getAccuracy() > 0f;
         float acc = hasAcc ? loc.getAccuracy() : 65f;
         synchronized (LocationLink.class) {

@@ -90,9 +90,13 @@ STUBS = {
             }
         }
     """,
-    "android.os.Build": "public static class VERSION { public static final int SDK_INT = 36; }",
+    "android.os.Build": "public static class VERSION { public static int SDK_INT = 36; }",
     "android.os.Bundle": "",
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
+    "android.os.SystemClock": """
+        public static long elapsedNs = 10_000_000_000L;
+        public static long elapsedRealtimeNanos() { return elapsedNs; }
+    """,
     "android.util.Log": "public static int w(String t, String m, Throwable e) { return 0; }",
     "dev.idroid.panel.BatteryLink": """
         static final java.util.List<byte[]> posted = new java.util.ArrayList<>();
@@ -146,8 +150,10 @@ public class LocationFilterTest {
         check(LocationLink.shouldAcceptFix(true, 180f, t0 + 3_000_000_001L, t0), "fallback after 3s");
         check(LocationLink.shouldAcceptFix(false, 0f, t0 + 4_000_000_000L, t0), "unknown acc fallback after 3s");
 
-        // End-to-end provider switching & filtering through start/onLocationChanged/stop.
+        // End-to-end provider switching & filtering through start/onLocationChanged/onCarPlayRouteChanged/stop.
         Context app = new Context();
+        android.os.Build.VERSION.SDK_INT = 36;
+        android.os.SystemClock.elapsedNs = t0;
         CarPlay.active = null;
         BatteryLink.posted.clear();
         LocationLink.start(app);
@@ -158,29 +164,60 @@ public class LocationFilterTest {
         app.lm.activeListener.onLocationChanged(new Location(t0, true, 8f));
         check(BatteryLink.posted.size() == 1, "high-precision fix must be posted");
         // Coarse jump and older out-of-order fix are suppressed.
+        android.os.SystemClock.elapsedNs = t0 + 500_000_000L;
         app.lm.activeListener.onLocationChanged(new Location(t0 + 500_000_000L, true, 90f));
         app.lm.activeListener.onLocationChanged(new Location(t0 - 100_000_000L, true, 6f));
         check(BatteryLink.posted.size() == 1, "coarse and out-of-order fixes must be suppressed");
 
-        // CarPlay becomes active -> next callback upgrades seamlessly to GPS + FUSED without losing filter state.
-        CarPlay.active = new CarPlay.Link();
-        app.lm.activeListener.onLocationChanged(new Location(t0 + 1_000_000_000L, true, 12f));
-        check(BatteryLink.posted.size() == 2, "accurate fix during CarPlay activation must be posted");
-        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER)),
-                "CarPlay active must register GPS + FUSED: " + app.lm.registered);
-        // Filter state preserved across upgrade: an older fix is still rejected.
-        app.lm.activeListener.onLocationChanged(new Location(t0 + 500_000_000L, true, 5f));
-        check(BatteryLink.posted.size() == 2, "stale fix after provider upgrade must stay rejected");
+        // Future-dated precise fix is clamped to elapsedRealtimeNanos() and must not freeze the stream.
+        android.os.SystemClock.elapsedNs = t0 + 1_000_000_000L;
+        app.lm.activeListener.onLocationChanged(new Location(t0 + 60_000_000_000L, true, 6f));
+        check(BatteryLink.posted.size() == 2, "clamped future fix must be posted");
+        android.os.SystemClock.elapsedNs = t0 + 1_500_000_000L;
+        app.lm.activeListener.onLocationChanged(new Location(t0 + 1_500_000_000L, true, 8f));
+        check(BatteryLink.posted.size() == 3, "subsequent valid fix after future timestamp must not be blocked");
 
-        // Tunnel fallback (> 3 s after last precise fix) is accepted, and CarPlay ending drops back to FUSED.
+        // CarPlay becomes active without waiting for another location fix -> immediate GPS + FUSED upgrade.
+        CarPlay.active = new CarPlay.Link();
+        LocationLink.onCarPlayRouteChanged();
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.FUSED_PROVIDER)),
+                "CarPlay connect without fix must immediately register GPS + FUSED: " + app.lm.registered);
+        // Filter state preserved across upgrade: an older fix is still rejected.
+        app.lm.activeListener.onLocationChanged(new Location(t0 + 1_000_000_000L, true, 5f));
+        check(BatteryLink.posted.size() == 3, "stale fix after provider upgrade must stay rejected");
+
+        // CarPlay disconnects without waiting for a location callback -> immediate drop back to FUSED.
         CarPlay.active = null;
-        app.lm.activeListener.onLocationChanged(new Location(t0 + 5_000_000_000L, true, 120f));
-        check(BatteryLink.posted.size() == 3, "coarse fallback after 3s hold must be accepted");
+        LocationLink.onCarPlayRouteChanged();
         check(app.lm.registered.equals(Arrays.asList(LocationManager.FUSED_PROVIDER)),
-                "CarPlay stop must return to FUSED only: " + app.lm.registered);
+                "CarPlay disconnect without fix must immediately return to FUSED only: " + app.lm.registered);
+
+        // Tunnel fallback (> 3 s after last precise fix) is accepted.
+        android.os.SystemClock.elapsedNs = t0 + 5_000_000_000L;
+        app.lm.activeListener.onLocationChanged(new Location(t0 + 5_000_000_000L, true, 120f));
+        check(BatteryLink.posted.size() == 4, "coarse fallback after 3s hold must be accepted");
 
         LocationLink.stop(app);
         check(app.lm.activeListener == null && app.lm.registered.isEmpty(), "stop must remove updates");
+
+        // Route changes while stopped must not register background listeners.
+        CarPlay.active = new CarPlay.Link();
+        LocationLink.onCarPlayRouteChanged();
+        check(app.lm.activeListener == null && app.lm.registered.isEmpty(),
+                "route change while stopped must stay inactive");
+
+        // Android 11 (SDK 30) fallback uses GPS + NETWORK both outside and during CarPlay.
+        android.os.Build.VERSION.SDK_INT = 30;
+        CarPlay.active = null;
+        LocationLink.start(app);
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)),
+                "Android 11 normal mode must use GPS + NETWORK: " + app.lm.registered);
+        CarPlay.active = new CarPlay.Link();
+        LocationLink.onCarPlayRouteChanged();
+        check(app.lm.registered.equals(Arrays.asList(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER)),
+                "Android 11 CarPlay mode must stay on GPS + NETWORK: " + app.lm.registered);
+        LocationLink.stop(app);
+        check(app.lm.activeListener == null && app.lm.registered.isEmpty(), "Android 11 stop must remove updates");
         System.out.println("LocationFilterTest: ok");
     }
 }

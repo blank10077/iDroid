@@ -88,6 +88,7 @@ final class CarPlay {
         current = null;
         old.link = null;
         old.closeServer();
+        LocationLink.onCarPlayRouteChanged();
         old.main.post(() -> old.release(old.request));
     }
 
@@ -215,6 +216,7 @@ final class CarPlay {
             try { cm.unregisterNetworkCallback(expected); } catch (RuntimeException ignored) { }
         }
         expected.pending = null;
+        LocationLink.onCarPlayRouteChanged();
         if (current == this) WifiLink.refresh();
     }
 
@@ -296,6 +298,7 @@ final class CarPlay {
                 link = null;
                 waitForAddress();
             }
+            LocationLink.onCarPlayRouteChanged();
             WifiLink.refresh();
         }
 

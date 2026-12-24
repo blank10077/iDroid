@@ -22,6 +22,10 @@ STUBS.update({
         static void refresh() { announced = CarPlay.requestSession(); }
         static java.io.File socketPath(android.content.Context c) { return new java.io.File("unused"); }
     """,
+    "dev.idroid.panel.LocationLink": """
+        static int routeChanges;
+        static void onCarPlayRouteChanged() { ++routeChanges; }
+    """,
     "android.os.Looper": "public static Looper getMainLooper() { return new Looper(); }",
     "android.os.Handler": """
         public Handler(Looper looper) {}
@@ -155,6 +159,8 @@ public class RequestReplay {
         check(CarPlay.route() == null);
         ready(current);
         check(CarPlay.route() != null && CarPlay.route().network == wifi && CarPlay.route().session == next);
+        int changesBeforeStop = LocationLink.routeChanges;
+        check(changesBeforeStop > 0);
         CarPlay.leave(pending);
         CarPlay.approve(pending);
         old.onLost(wifi);
@@ -162,7 +168,8 @@ public class RequestReplay {
         check(cm.requests == 2 && cm.callback == current && CarPlay.route() != null);
         check(third.joining() && !second.joining());
         CarPlay.stop();
-        check(CarPlay.requestSession() == 0 && cm.registered.isEmpty() && !third.joining());
+        check(CarPlay.requestSession() == 0 && cm.registered.isEmpty() && !third.joining()
+                && LocationLink.routeChanges > changesBeforeStop);
         CarPlay.configure(app, true);
         firstBoot.handoff("test", "test-only", "192.0.2.1", 7000);
         ready(current);
