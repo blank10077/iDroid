@@ -994,11 +994,12 @@ Sys do_open(ThreadHost* th, int64_t dirfd, uint64_t p, int dflags, int mode) {
       return Sys::fail(d::EACCES_);
     return host(bluetooth::open_endpoint(commands, lflags));
   }
-  // airplayd's display encoder has its own encoder-only device. Select mode 8
-  // before returning the socket. Camera capture nodes remain camera-only.
+  // airplayd's display encoder has its own encoder-only device. Select mode 11
+  // (low-latency real-time CarPlay/AirPlay AVC: BT.709, CBR, 30 fps operating rate,
+  // dynamic PTS) before returning the socket. Camera capture nodes remain camera-only.
   if (!strcmp(host_path, "/dev/idroid-carplay-encoder")) {
     if (!carplay_encoder_allowed() || (lflags & O_ACCMODE) != O_RDWR) return Sys::fail(d::EACCES_);
-    return open_bridge(lflags, "camera.sock", 8);
+    return open_bridge(lflags, "camera.sock", 11);
   }
   if (!strcmp(host_path, "/dev/idroid-camera-encoder")) return open_camera(lflags, 8);
   if (!strcmp(host_path, "/dev/idroid-screen-encoder")) return open_screen_encoder(lflags);

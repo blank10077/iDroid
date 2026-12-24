@@ -204,12 +204,14 @@ final class CameraLink implements Closeable {
             socket.setSoTimeout(5000);
             InputStream in = new LocalSocketInput(socket.getInputStream());
             int mode = in.read();
-            if (mode == 8 || mode == 9) {
+            if (mode == VideoEncoderLink.MODE_CAMERA_AVC
+                    || mode == VideoEncoderLink.MODE_SCREEN_HEVC
+                    || mode == VideoEncoderLink.MODE_CARPLAY_AVC) {
                 synchronized (this) {
                     if (closed) return;
                     encoders.add(socket);
                 }
-                try { VideoEncoderLink.serve(socket, mode == 9); }
+                try { VideoEncoderLink.serve(socket, mode); }
                 finally {
                     synchronized (this) { encoders.remove(socket); }
                 }
