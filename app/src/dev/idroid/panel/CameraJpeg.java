@@ -78,17 +78,25 @@ final class CameraJpeg {
         m.postTranslate(wireW * 0.5f, wireH * 0.5f);
 
         Bitmap dst = Bitmap.createBitmap(wireW, wireH, Bitmap.Config.ARGB_8888);
+        dst.setHasAlpha(false);
         Canvas canvas = new Canvas(dst);
         Paint paint = new Paint(Paint.FILTER_BITMAP_FLAG | Paint.DITHER_FLAG);
         canvas.drawBitmap(src, m, paint);
         return dst;
     }
 
+    private static native boolean bitmapToNv12Native(Bitmap bitmap, byte[] dst, int headerBytes);
+
     private static byte[] bitmapToNv12Frame(Bitmap bitmap, long timestampNs) {
         int w = bitmap.getWidth(), h = bitmap.getHeight();
         byte[] frame = new byte[HEADER_BYTES + w * h * 3 / 2];
         frame[0] = 1;
         ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN).putLong(1, timestampNs);
+        if (DisplayLink.LOADED) {
+            try {
+                if (bitmapToNv12Native(bitmap, frame, HEADER_BYTES)) return frame;
+            } catch (UnsatisfiedLinkError ignored) {}
+        }
         int[] twoRows = new int[w * 2];
         int yBase = HEADER_BYTES;
         int uvBase = HEADER_BYTES + w * h;
