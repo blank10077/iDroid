@@ -558,6 +558,12 @@ int main() {
   // ID 6 must get slot 1 so slot 0 visibly lifts while slot 1 starts down!
   assert(ptracker.decode(par_layout, make_par(0, 1, 500, 500, 1, 6, 500, 500), tracked, &rmask));
   assert(!tracked[0].down && tracked[1].down && ptracker.find_slot(1) == -1 && ptracker.find_slot(6) == 1 && rmask == 0);
+  // Consecutive replacement alternating back to slot 0: ID 6 lifts from slot 1 and ID 7 starts in slot 0.
+  assert(ptracker.decode(par_layout, make_par(0, 6, 500, 500, 1, 7, 500, 500), tracked, &rmask));
+  assert(tracked[0].down && !tracked[1].down && ptracker.find_slot(6) == -1 && ptracker.find_slot(7) == 0 && rmask == 0);
+  // Lift ID 7 and start ID 6 again in slot 1 to continue the saturation test below.
+  assert(ptracker.decode(par_layout, make_par(0, 7, 500, 500, 1, 6, 500, 500), tracked, &rmask));
+  assert(!tracked[0].down && tracked[1].down && ptracker.find_slot(7) == -1 && ptracker.find_slot(6) == 1 && rmask == 0);
   // Saturate all 5 slots (IDs 6, 2, 3, 4, 5), then lift ID 6 and start ID 9 in one packet:
   // forced reuse of slot 1 must set restart_mask bit 1.
   assert(ptracker.decode(par_layout, make_par(1, 2, 100, 100, 1, 3, 200, 200), tracked, &rmask));
@@ -565,6 +571,21 @@ int main() {
   assert(ptracker.find_slot(6) == 1 && ptracker.find_slot(5) >= 0);
   assert(ptracker.decode(par_layout, make_par(0, 6, 500, 500, 1, 9, 500, 500), tracked, &rmask));
   assert((rmask & (1u << 1)) != 0 && tracked[1].down && ptracker.find_slot(9) == 1);
+
+  // Parallel descriptor without Contact Count: a zero-filled leading unused slot
+  // (tip=0, id=0) followed by an active contact with ID 0 in the second slot must
+  // NOT spuriously release or reallocate ID 0 on repeated reports.
+  TouchTracker lead_zero_tracker{};
+  assert(lead_zero_tracker.decode(par_layout, make_par(0, 0, 0, 0, 1, 0, 500, 500), tracked, &rmask));
+  assert(lead_zero_tracker.find_slot(0) == 0 && tracked[0].down && !tracked[1].down && rmask == 0);
+  assert(lead_zero_tracker.decode(par_layout, make_par(0, 0, 0, 0, 1, 0, 500, 500), tracked, &rmask));
+  assert(lead_zero_tracker.find_slot(0) == 0 && tracked[0].down && !tracked[1].down && rmask == 0);
+  assert(lead_zero_tracker.decode(par_layout, make_par(0, 0, 0, 0, 1, 0, 520, 500), tracked, &rmask));
+  assert(lead_zero_tracker.find_slot(0) == 0 && tracked[0].down && tracked[0].x == 0.52f &&
+         !tracked[1].down && rmask == 0);
+  // Real release when both slots have tip=0.
+  assert(lead_zero_tracker.decode(par_layout, make_par(0, 0, 0, 0, 0, 0, 520, 500), tracked, &rmask));
+  assert(lead_zero_tracker.find_slot(0) == -1 && !tracked[0].down && !tracked[1].down && rmask == 0);
 
   // ControlQueue unit tests: atomic push_batch, overflow rejection, teardown reserve preserving
   // a surviving connection's key-up at the head of a saturated non-scroll ring, multi-connection

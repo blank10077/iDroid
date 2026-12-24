@@ -1459,6 +1459,203 @@ static void test_carplay_controls() {
   }
   expect("close touch F", hid_request(2816, mig::Kobj::kIoConnect, touch_f).ret, 0);
   expect("close ctrl F", hid_request(2816, mig::Kobj::kIoConnect, ctrl_f).ret, 0);
+
+  // 7. Overlapping reconnect: touchscreen A still active when airplayd registers explicit
+  //    controls B, then a UUID-less sibling controls B, and finally touchscreen B. The
+  //    UUID-less sibling must NOT inherit A's UUID or replace/clear B's controls generation.
+  auto touch_g1 = open_res();
+  auto ctrl_g1 = open_res();
+  auto ctrl_g2 = open_res();
+  auto touch_g2 = open_res();
+  const char* uuid_g1 = "11111111-4444-4000-8000-0123456789ab";
+  const char* uuid_g2 = "22222222-5555-4000-8000-0123456789ab";
+  expect("create touch G1 (display A)", create_hid(touch_g1, touch_desc, uuid_g1), 0);
+  expect("create explicit ctrl G1 (display B)",
+         create_hid(ctrl_g1, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), uuid_g2), 0);
+  expect("ctrl G1 pre-sibling event", send_ctrl(ctrl_g1, 0x01, 1), 0);
+  expect("create UUID-less sibling ctrl G2 (display B)",
+         create_hid(ctrl_g2, std::string(reinterpret_cast<const char*>(ctrl_desc), sizeof ctrl_desc), nullptr), 0);
+  // ctrl G1 must remain valid in the same controls generation, and ctrl G2 must share it.
+  expect("ctrl G1 still valid after UUID-less sibling", send_ctrl(ctrl_g1, 0x00, 0), 0);
+  expect("ctrl G2 sibling sends event", send_ctrl(ctrl_g2, 0x02, 0), 0);
+  expect("ctrl G2 sibling releases event", send_ctrl(ctrl_g2, 0x00, 0), 0);
+  expect("create touch G2 (display B)", create_hid(touch_g2, touch_desc, uuid_g2), 0);
+  {
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, ctrl_b_match, ctrl_a_match;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(ctrl_b_match,
+              "<dict><key>Product</key><string>CarPlay Controls</string>"
+              "<key>displayUUID</key><string>22222222-5555-4000-8000-0123456789ab</string></dict>");
+      putCStr(ctrl_a_match,
+              "<dict><key>Product</key><string>CarPlay Controls</string>"
+              "<key>displayUUID</key><string>11111111-4444-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_b_match) == ~0ull) usleep(1000);
+      const uint64_t ctrl_obj = ipc::g_last_io_object;
+      if (ask_port(2873, mig::Kobj::kIoMain, 0, ctrl_a_match) != ~0ull) _exit(3);
+      uint64_t qconn = 0;
+      uint32_t* q = open_hid_queue(ctrl_obj, qconn);
+      if (!q || hid_request(2818, mig::Kobj::kIoConnect, qconn).ret) _exit(4);
+      int scrolls = 0, downs = 0, ups = 0;
+      for (int wait = 0; wait < 200 && (scrolls < 1 || downs < 2 || ups < 2); ++wait) {
+        uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+        scrolls = downs = ups = 0;
+        while (at < end) {
+          const uint32_t* e = q + 3 + at / 4;
+          uint32_t sz = e[0];
+          uint32_t type = e[9];
+          if (type == 6) ++scrolls;
+          else if (type == 3) {
+            if (e[13]) ++downs;
+            else ++ups;
+          }
+          at += 4 + sz;
+        }
+        if (scrolls < 1 || downs < 2 || ups < 2) usleep(5000);
+      }
+      _exit((scrolls == 1 && downs == 2 && ups == 2) ? 0 : 5);
+    }
+    int status = 0;
+    expect("UUID-less sibling preserves controls B generation and events while touch A is active",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+  expect("close touch G1", hid_request(2816, mig::Kobj::kIoConnect, touch_g1).ret, 0);
+  expect("close touch G2", hid_request(2816, mig::Kobj::kIoConnect, touch_g2).ret, 0);
+  expect("close ctrl G1", hid_request(2816, mig::Kobj::kIoConnect, ctrl_g1).ret, 0);
+  expect("close ctrl G2", hid_request(2816, mig::Kobj::kIoConnect, ctrl_g2).ret, 0);
+
+  // 8. HID delivery ordering for consecutive parallel touch replacements alternating
+  //    between slots 0 and 1: every outgoing contact lift must be delivered BEFORE
+  //    its replacement contact starts so sequential touches never appear as a
+  //    transient two-finger gesture (event_count must stay 2 on every single event).
+  static constexpr uint8_t par_touch_raw[] = {
+      0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+      // Finger 0
+      0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      // Finger 1
+      0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,
+      0x09, 0x42, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
+      0x75, 0x07, 0x95, 0x01, 0x81, 0x03,
+      0x09, 0x51, 0x15, 0x00, 0x25, 0xff, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
+      0x05, 0x01, 0x15, 0x00, 0x26, 0xe8, 0x03, 0x75, 0x10, 0x95, 0x01,
+      0x09, 0x30, 0x81, 0x02, 0x09, 0x31, 0x81, 0x02,
+      0xc0,
+      0xc0,
+  };
+  auto send_par_touch = [](uint64_t conn, uint8_t t0, uint8_t id0, uint16_t x0, uint16_t y0,
+                           uint8_t t1, uint8_t id1, uint16_t x1, uint16_t y1) {
+    uint8_t pkt[12] = {
+        t0, id0, static_cast<uint8_t>(x0 & 0xff), static_cast<uint8_t>(x0 >> 8),
+        static_cast<uint8_t>(y0 & 0xff), static_cast<uint8_t>(y0 >> 8),
+        t1, id1, static_cast<uint8_t>(x1 & 0xff), static_cast<uint8_t>(x1 >> 8),
+        static_cast<uint8_t>(y1 & 0xff), static_cast<uint8_t>(y1 >> 8),
+    };
+    return call_method(conn, 2, {0}, pkt, sizeof pkt, 0).ret;
+  };
+  auto touch_h = open_res();
+  const char* uuid_h = "33333333-6666-4000-8000-0123456789ab";
+  expect("create parallel touch H",
+         create_hid(touch_h, std::string(reinterpret_cast<const char*>(par_touch_raw), sizeof par_touch_raw), uuid_h), 0);
+  {
+    int to_child[2]{-1, -1}, to_parent[2]{-1, -1};
+    expect("pipes for touch delivery order test", pipe(to_child) == 0 && pipe(to_parent) == 0, 1);
+    pid_t pid = fork();
+    if (pid == 0) {
+      alarm(5);
+      close(to_child[1]);
+      close(to_parent[0]);
+      shm::reset_after_fork();
+      iokit::reset_after_fork();
+      strcpy(g_exe_path, "/usr/libexec/backboardd");
+      g_run_host_threads = true;
+      std::string buttons, touch_match;
+      putCStr(buttons, "<dict><key>IONameMatch</key><string>buttons</string></dict>");
+      putCStr(touch_match,
+              "<dict><key>displayUUID</key><string>33333333-6666-4000-8000-0123456789ab</string></dict>");
+      const auto service = ask_port(2873, mig::Kobj::kIoMain, 0, buttons);
+      if (service == ~0ull || hid_request(2862, mig::Kobj::kIoObject, service, 0x65737563).ret) _exit(2);
+      while (ask_port(2873, mig::Kobj::kIoMain, 0, touch_match) == ~0ull) usleep(1000);
+      const uint64_t touch_obj = ipc::g_last_io_object;
+      uint64_t qconn = 0;
+      uint32_t* q = open_hid_queue(touch_obj, qconn);
+      if (!q || hid_request(2818, mig::Kobj::kIoConnect, qconn).ret) _exit(3);
+      char ack = 1, go = 0;
+      if (write(to_parent[1], &ack, 1) != 1) _exit(4);
+      if (read(to_child[0], &go, 1) != 1) _exit(5);
+      // Expect exactly 8 single-finger digitizer events (hand + 1 finger = 2 * 188 bytes each):
+      // (slot 0 down), (slot 0 up), (slot 1 down), (slot 1 up), (slot 0 down), (slot 0 up), (slot 1 down), (slot 1 up).
+      constexpr uint32_t kElemBytes = 28u + 160u;
+      constexpr uint32_t kOptTouch = 1u << 17;
+      struct Step { uint32_t idx; bool down; };
+      constexpr Step expected[8] = {
+          {1, true}, {1, false}, {2, true}, {2, false},
+          {1, true}, {1, false}, {2, true}, {2, false},
+      };
+      int count = 0;
+      for (int wait = 0; wait < 200 && count < 8; ++wait) {
+        uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+        count = 0;
+        while (at < end) {
+          const uint32_t* e = q + 3 + at / 4;
+          uint32_t sz = e[0];
+          ++count;
+          at += 4 + sz;
+        }
+        if (count < 8) usleep(5000);
+      }
+      if (count != 8) _exit(6);
+      uint32_t at = 0, end = __atomic_load_n(&q[2], __ATOMIC_ACQUIRE);
+      for (int i = 0; i < 8; ++i) {
+        if (at >= end) _exit(7);
+        const uint32_t* e = q + 3 + at / 4;
+        uint32_t sz = e[0];
+        if (sz != 2u * kElemBytes) _exit(8);  // must never emit 2 simultaneous fingers (3 * kElemBytes)
+        const uint8_t* body = reinterpret_cast<const uint8_t*>(e + 1);
+        uint32_t event_count = 0, finger_opts = 0, finger_idx = 0;
+        memcpy(&event_count, body + 24, 4);
+        memcpy(&finger_opts, body + kElemBytes + 28 + 8, 4);
+        memcpy(&finger_idx, body + kElemBytes + 28 + 40, 4);
+        bool down = (finger_opts & kOptTouch) != 0;
+        if (event_count != 2 || finger_idx != expected[i].idx || down != expected[i].down) _exit(9 + i);
+        at += 4 + sz;
+      }
+      _exit(at == end ? 0 : 20);
+    }
+    close(to_child[0]);
+    close(to_parent[1]);
+    char ready = 0;
+    expect("touch delivery reader opened queue", read(to_parent[0], &ready, 1) == 1, 1);
+    expect("par touch report 1: ID 1 down (slot 0)", send_par_touch(touch_h, 1, 1, 500, 500, 0, 0, 0, 0), 0);
+    expect("par touch report 2: ID 1 up (slot 0) + ID 6 down (slot 1)",
+           send_par_touch(touch_h, 0, 1, 500, 500, 1, 6, 600, 600), 0);
+    expect("par touch report 3: ID 6 up (slot 1) + ID 7 down (slot 0)",
+           send_par_touch(touch_h, 0, 6, 600, 600, 1, 7, 500, 500), 0);
+    expect("par touch report 4: ID 7 up (slot 0) + ID 8 down (slot 1)",
+           send_par_touch(touch_h, 0, 7, 500, 500, 1, 8, 700, 700), 0);
+    expect("par touch report 5: ID 8 up (slot 1)", send_par_touch(touch_h, 0, 8, 700, 700, 0, 0, 0, 0), 0);
+    char go = 1;
+    expect("signal touch delivery reader", write(to_child[1], &go, 1) == 1, 1);
+    close(to_child[1]);
+    close(to_parent[0]);
+    int status = 0;
+    expect("alternating slot 0/1 touch replacements deliver lifts before downs without 2-finger overlap",
+           pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0, 1);
+  }
+  expect("close touch H", hid_request(2816, mig::Kobj::kIoConnect, touch_h).ret, 0);
   g_exe_path[0] = 0;
 }
 

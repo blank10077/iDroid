@@ -833,6 +833,34 @@ struct TouchTracker {
       }
     }
 
+    // Pre-scan all contact IDs reported down in this packet so an unused
+    // zero-filled slot appearing before an active contact (e.g. Contact ID 0
+    // in slot 1 while slot 0 is zero-padded) cannot spuriously release it.
+    uint32_t pkt_down_ids[kMaxTouchSlots]{};
+    size_t pkt_down_id_count = 0;
+    for (uint32_t i = 0; i < nslots; ++i) {
+      const TouchSlotLayout& sl = layout.slots[i];
+      if (sl.slot.present && read_tip(sl)) {
+        uint32_t cid = read_ubits(payload, payload_len, sl.slot.bit_offset, sl.slot.bit_size);
+        bool seen = false;
+        for (size_t j = 0; j < pkt_down_id_count; ++j) {
+          if (pkt_down_ids[j] == cid) {
+            seen = true;
+            break;
+          }
+        }
+        if (!seen && pkt_down_id_count < kMaxTouchSlots) {
+          pkt_down_ids[pkt_down_id_count++] = cid;
+        }
+      }
+    }
+    auto id_down_in_pkt = [&](uint32_t cid) {
+      for (size_t j = 0; j < pkt_down_id_count; ++j) {
+        if (pkt_down_ids[j] == cid) return true;
+      }
+      return false;
+    };
+
     uint8_t pkt_down_mask = 0;
     uint8_t released_in_pkt = 0;
     uint8_t restart_mask = 0;
@@ -868,9 +896,9 @@ struct TouchTracker {
           }
         } else {
           int s = find_slot(cid);
-          // Ignore trailing zero-padded unused slots that collide with an active
-          // contact ID already reported down in this same packet.
-          if (s >= 0 && !(pkt_down_mask & (1u << s))) {
+          // Ignore zero-filled unused slots (leading or trailing) that share a
+          // contact ID reported down elsewhere in this same packet.
+          if (s >= 0 && !id_down_in_pkt(cid) && !(pkt_down_mask & (1u << s))) {
             if (finger[s].down) released_in_pkt |= static_cast<uint8_t>(1u << s);
             finger[s] = {false, fx, fy};
             slot_id[s] = kFreeId;

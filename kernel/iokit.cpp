@@ -4731,16 +4731,26 @@ void deliver_report(const hostlink::Input& in) {
 
 void deliver_car_touch(const carplay::TouchFrame& frame) {
   auto& service = *hid_service(g_car_touch.node);
+  // First pass: emit all outgoing contact lifts and same-slot restart lifts
+  // before any moves or replacement downs so a replacement contact allocated
+  // into a lower-numbered slot never overlaps a departing contact as a
+  // transient two-finger gesture.
   for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
-    auto& f = g_car_fingers[i];
-    bool down = frame.finger[i].down;
-    float x = down ? frame.finger[i].x : f.x;
-    float y = down ? frame.finger[i].y : f.y;
-    if ((frame.restart_mask & (1u << i)) && f.down) {
+    const auto& f = g_car_fingers[i];
+    if (!f.down) continue;
+    if (!frame.finger[i].down || (frame.restart_mask & (1u << i))) {
       touch_from_host(service, i, 2, f.x, f.y, frame.time_ns);
     }
-    if (down == f.down && (!down || (f.x == x && f.y == y))) continue;
-    touch_from_host(service, i, down ? (f.down ? 1 : 0) : 2, x, y, frame.time_ns);
+  }
+  // Second pass: emit moves for continuing contacts and downs for new or
+  // restarted contacts.
+  for (unsigned i = 0; i < carplay::kMaxTouchSlots; ++i) {
+    const auto& f = g_car_fingers[i];
+    if (!frame.finger[i].down) continue;
+    float x = frame.finger[i].x;
+    float y = frame.finger[i].y;
+    if (f.down && f.x == x && f.y == y) continue;
+    touch_from_host(service, i, f.down ? 1 : 0, x, y, frame.time_ns);
   }
 }
 
@@ -5651,8 +5661,11 @@ int32_t create_car_buttons(Connection& cn, const Value& props, const Value& desc
   bool approved = false;
   if (prop_bool_value(props, "isApprovedCarPlayDevice", &approved))
     ctrl.flags |= kCarHasApproval | (approved ? kCarApproved : 0);
-  if (auto* u = props.get("displayUUID"); u && u->t == Value::kString && u->s.size() < sizeof ctrl.uuid)
+  bool has_explicit_uuid = false;
+  if (auto* u = props.get("displayUUID"); u && u->t == Value::kString && u->s.size() < sizeof ctrl.uuid) {
     memcpy(ctrl.uuid, u->s.c_str(), u->s.size() + 1);
+    has_explicit_uuid = ctrl.uuid[0] != 0;
+  }
   if (auto* p = props.get("Product"); p && p->t == Value::kString)
     snprintf(ctrl.name, sizeof ctrl.name, "%s", p->s.c_str());
   if (auto* v = props.get("VendorID"); v && v->t == Value::kNumber) ctrl.vendor = v->num;
@@ -5662,16 +5675,20 @@ int32_t create_car_buttons(Connection& cn, const Value& props, const Value& desc
   {
     shm::Hold hold(g_buttons->lock);
     const int32_t self = proc::self_pid();
-    // Inherit displayUUID only from an active touchscreen owned by this same producer.
-    if (!ctrl.uuid[0] && g_buttons->touches.source != 0 &&
-        g_buttons->touches.producer_pid == self && g_buttons->display.uuid[0]) {
+    const bool same_owner_active =
+        g_buttons->controls.source != 0 && g_buttons->controls.producer_pid == self;
+    // Inherit displayUUID from an active same-producer touchscreen only when no
+    // same-owner controls UUID is already established. Never let an inherited
+    // UUID from an outgoing touchscreen replace a newer controls generation.
+    if (!has_explicit_uuid && !(same_owner_active && g_buttons->controls_display.uuid[0]) &&
+        g_buttons->touches.source != 0 && g_buttons->touches.producer_pid == self &&
+        g_buttons->display.uuid[0]) {
       memcpy(ctrl.uuid, g_buttons->display.uuid, sizeof ctrl.uuid);
     }
     // A different explicit displayUUID from the same producer PID starts a new
     // replacement display generation so old controls cannot keep submitting to it.
     const bool display_replaced =
-        g_buttons->controls.source != 0 && g_buttons->controls.producer_pid == self &&
-        ctrl.uuid[0] != 0 && g_buttons->controls_display.uuid[0] != 0 &&
+        same_owner_active && has_explicit_uuid && g_buttons->controls_display.uuid[0] != 0 &&
         strcmp(g_buttons->controls_display.uuid, ctrl.uuid) != 0;
     bool first_for_owner = false;
     buttons->owner_gen = g_buttons->controls.attach(self, &first_for_owner, display_replaced);
