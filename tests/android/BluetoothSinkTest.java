@@ -504,6 +504,93 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         serial.serialOnly();
         serial.accessoryStream();
         new BluetoothSinkTest(true, false).initiate();
+        new BluetoothSinkTest(true, false).restartCarPlay();
         System.out.println("BluetoothSinkTest: ok");
+    }
+
+    private static int le(byte[] b, int o) {
+        return (b[o] & 255) | (b[o + 1] & 255) << 8;
+    }
+
+    private void restartCarPlay() throws IOException {
+        // 1. When RFCOMM is open, restartCarPlayClient() disconnects RFCOMM (0x43) first,
+        // tolerates in-flight RFCOMM frames (e.g. guest UA for DISC) during teardown without
+        // aborting the ACL, then restarts SDP client discovery (0x44) on code 7.
+        open(0x43, 3);
+        sink.restartCarPlayClient();
+        byte[] discReq = reply(1);
+        check(discReq.length == 8 && discReq[0] == 6 && le(discReq, 6) == 0x43);
+        // Delayed RFCOMM UA / UIH frame arriving while RFCOMM is closing must be ignored safely.
+        send(0x43, 9, 0x73, 1, 0xf3);
+        check(replies.isEmpty());
+        int reqId = discReq[1] & 255;
+        int remoteCid = le(discReq, 4);
+        send(1, 7, reqId, 4, 0, remoteCid & 255, remoteCid >> 8, 0x43, 0);
+        byte[] sdpConn = reply(1);
+        check(sdpConn.length == 8 && sdpConn[0] == 2 && le(sdpConn, 4) == 1 && le(sdpConn, 6) == 0x44);
+        check(replies.isEmpty());
+
+        // 2. When neither RFCOMM nor SDP client is open, restartCarPlayClient() starts SDP directly.
+        BluetoothSinkTest idle = new BluetoothSinkTest(true, false);
+        idle.sink.restartCarPlayClient();
+        byte[] directSdp = idle.reply(1);
+        check(directSdp.length == 8 && directSdp[0] == 2 && le(directSdp, 4) == 1 && le(directSdp, 6) == 0x44);
+        check(idle.replies.isEmpty());
+
+        // 3. Crossed L2CAP Disconnection Requests (code 6 from both sides): late code 7 for our
+        // request must be idempotent and never abort the restarted SDP discovery.
+        BluetoothSinkTest crossed = new BluetoothSinkTest(true, false);
+        crossed.open(0x43, 3);
+        crossed.sink.restartCarPlayClient();
+        byte[] ourDisc = crossed.reply(1);
+        check(ourDisc.length == 8 && ourDisc[0] == 6 && le(ourDisc, 6) == 0x43);
+        int ourId = ourDisc[1] & 255;
+        int remCid = le(ourDisc, 4);
+        // Guest simultaneously sends code 6 for the same channel.
+        crossed.send(1, 6, 77, 4, 0, 0x43, 0, remCid & 255, remCid >> 8);
+        crossed.expect(1, 7, 77, 4, 0, 0x43, 0, remCid & 255, remCid >> 8);
+        byte[] restartedSdp = crossed.reply(1);
+        check(restartedSdp.length == 8 && restartedSdp[0] == 2 && le(restartedSdp, 6) == 0x44);
+        // Guest's code 7 reply to our earlier code 6 arrives late and must be ignored cleanly.
+        crossed.send(1, 7, ourId, 4, 0, remCid & 255, remCid >> 8, 0x43, 0);
+        check(crossed.replies.isEmpty());
+
+        // 4. Overlapping SDP client + open RFCOMM: restartCarPlayClient() tears down SDP first,
+        // tolerates an outstanding SDP reply arriving before code 7, refuses any guest DLCI open
+        // on the retiring RFCOMM channel while SDP closes, then automatically tears down RFCOMM
+        // on SDP's code 7, and restarts SDP on RFCOMM's code 7.
+        BluetoothSinkTest overlap2 = new BluetoothSinkTest(true, false);
+        overlap2.sink.startCarPlayClient();
+        byte[] sdpOpen = overlap2.reply(1);
+        int sdpId = sdpOpen[1] & 255;
+        overlap2.accept(sdpId, 0x44, 0x80);
+        overlap2.reply(0x180); // initial SDP query
+        // Guest opens RFCOMM control channel while SDP_CLIENT is still connected.
+        overlap2.open(0x43, 3);
+        overlap2.send(0x43, 3, 0x3f, 1, 0x1c);
+        overlap2.expect(324, 3, 0x73, 1, 0xd7);
+        // Now trigger restart while BOTH SDP_CLIENT and RFCOMM are open.
+        overlap2.sink.restartCarPlayClient();
+        byte[] sdpDisc = overlap2.reply(1);
+        check(sdpDisc.length == 8 && sdpDisc[0] == 6 && le(sdpDisc, 6) == 0x44);
+        // Outstanding valid SDP response arrives between code 6 and code 7: must be discarded cleanly.
+        overlap2.send(0x44, 7, 0, 1, 0, 10, 0, 7, 0x35, 5, 0x35, 3, 0x09, 0, 4, 0);
+        check(overlap2.replies.isEmpty());
+        // Guest tries to open DLCI 2 on the retiring RFCOMM channel while SDP is still closing:
+        // must be refused with DM without calling the accessory factory (opens stays 0).
+        overlap2.send(0x43, 3, 0xef, 21, 0x83, 17, 2, 0xf0, 7, 0, 0, 2, 0, 0, 0x70);
+        overlap2.expect(324, 1, 0xef, 21, 0x81, 17, 2, 0xe0, 7, 0, 200, 0, 0, 7, 0xaa);
+        overlap2.send(0x43, 11, 0x3f, 1, 0x59);
+        overlap2.expect(324, 11, 0x1f, 1, 0x73);
+        check(overlap2.opens == 0 && overlap2.closes == 0);
+        // Complete SDP_CLIENT disconnect -> must immediately send RFCOMM disconnect (no stall).
+        overlap2.send(1, 7, sdpDisc[1] & 255, 4, 0, le(sdpDisc, 4) & 255, le(sdpDisc, 4) >> 8, 0x44, 0);
+        byte[] rfDisc = overlap2.reply(1);
+        check(rfDisc.length == 8 && rfDisc[0] == 6 && le(rfDisc, 6) == 0x43);
+        // Complete RFCOMM disconnect -> must now start fresh SDP discovery, and reopen succeeds after.
+        overlap2.send(1, 7, rfDisc[1] & 255, 4, 0, le(rfDisc, 4) & 255, le(rfDisc, 4) >> 8, 0x43, 0);
+        byte[] freshSdp = overlap2.reply(1);
+        check(freshSdp.length == 8 && freshSdp[0] == 2 && le(freshSdp, 4) == 1 && le(freshSdp, 6) == 0x44);
+        check(overlap2.replies.isEmpty());
     }
 }
