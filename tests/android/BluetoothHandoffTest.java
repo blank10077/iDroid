@@ -228,6 +228,37 @@ public final class BluetoothHandoffTest {
         wi.accept(packet(message(0x5701, join(param(0, new byte[]{0}), param(0, new byte[]{0}), param(1, name), param(2, synthetic), param(3, mode)))));
         check(wifiInfoCalls[0] == 2);
 
+        // Any 0x4301 (including IPv6-only or incomplete) cancels a deferred factory join,
+        // whereas malformed link packets (bad checksum / oversize) or non-0x4301 messages do not.
+        int[] cancelDeferredCalls = new int[1];
+        int[] directCalls = new int[1];
+        BluetoothHandoff.Target cancelTarget = new BluetoothHandoff.Target() {
+            @Override public void handoff(String ssid, String password, String host, int port) {
+                if (host != null && port > 0) ++directCalls[0];
+            }
+            @Override public void cancelDeferred() {
+                ++cancelDeferredCalls[0];
+            }
+        };
+        BluetoothHandoff ipv6Drop = new BluetoothHandoff(cancelTarget);
+        ipv6Drop.accept(config);
+        check(cancelDeferredCalls[0] == 0);
+        // Bad checksum and unrelated control messages must not cancel a pending factory join.
+        ipv6Drop.accept(bad);
+        ipv6Drop.accept(packet(message(0x1234, message(0x4301, join(endpoint, group)))));
+        ipv6Drop.accept(packet(message(0x4301, new byte[4096])));
+        check(cancelDeferredCalls[0] == 0);
+        // An IPv6-only 0x4301 cancels the deferred factory join without triggering handoff().
+        ipv6Drop.accept(session("fe80::1", 53217));
+        check(cancelDeferredCalls[0] == 1 && directCalls[0] == 0);
+        // A portless or addressless 0x4301 also cancels any deferred factory join.
+        ipv6Drop.accept(session(null, 53217));
+        ipv6Drop.accept(session("192.0.2.10", 0));
+        check(cancelDeferredCalls[0] == 3 && directCalls[0] == 0);
+        // A later usable IPv4 0x4301 still succeeds on the same parser.
+        ipv6Drop.accept(session("192.0.2.10", 53217));
+        check(cancelDeferredCalls[0] == 4 && directCalls[0] == 1);
+
         System.out.println("BluetoothHandoffTest: ok");
     }
 }

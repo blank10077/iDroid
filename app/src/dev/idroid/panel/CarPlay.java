@@ -214,6 +214,15 @@ final class CarPlay {
             }
         }
 
+        @Override public void cancelDeferred() {
+            main.post(() -> {
+                if (deferredFactoryJoin != null) {
+                    main.removeCallbacks(deferredFactoryJoin);
+                    deferredFactoryJoin = null;
+                }
+            });
+        }
+
         @Override public void cancel() {
             main.post(() -> {
                 cancelled = true;

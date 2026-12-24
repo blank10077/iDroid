@@ -32,6 +32,9 @@ final class BluetoothHandoff {
         /** Whether the network this accessory announced was approved and is still wanted. */
         default boolean joining() { return false; }
 
+        /** Cancel a deferred credential-only join without closing the target. */
+        default void cancelDeferred() {}
+
         default void cancel() {}
     }
 
@@ -145,6 +148,9 @@ final class BluetoothHandoff {
         boolean session = id == 0x4301;
         boolean wifiInfo = id == 0x5701;
         if (session) {
+            // Any CarPlayStartSession supersedes an earlier deferred 0x5701/0x5703
+            // join even when its announced address is unusable (e.g. IPv6-only).
+            target.cancelDeferred();
             int group = 0, groupEnd = 0;
             for (int p = start; p < end; ) {
                 if (end - p < 4) return;

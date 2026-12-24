@@ -505,6 +505,24 @@ public class RequestReplay {
         app.wm.fireFailure(directSpec,
                 android.net.wifi.WifiManager.STATUS_LOCAL_ONLY_CONNECTION_FAILURE_USER_REJECT);
         check(CarPlay.route() != null && CarPlay.requestSession() == ds && directClear.joining());
+        CarPlay.leave(ds);
+
+        // cancelDeferred() removes a pending 800 ms factory join (e.g. after an unusable IPv6 0x4301)
+        // without closing the target so a later usable direct IPv4 0x4301 still works.
+        android.os.Handler.delayed.clear();
+        android.os.Handler.delays.clear();
+        BluetoothHandoff.Target ipv6Cancel = CarPlay.handoffTarget();
+        ipv6Cancel.handoff("DIRECT-IPV6", "pass1234", null, 0, 2, false);
+        check(CarPlay.requestSession() == 0 && android.os.Handler.delayed.size() == 1);
+        ipv6Cancel.cancelDeferred();
+        check(CarPlay.requestSession() == 0 && android.os.Handler.delayed.isEmpty() && !ipv6Cancel.joining());
+        ipv6Cancel.handoff("DIRECT-IPV6", "pass1234", "192.0.2.20", 7000, 2, false);
+        int ds2 = CarPlay.requestSession();
+        check(ds2 != 0 && "DIRECT-IPV6".equals(android.net.wifi.WifiNetworkSpecifier.lastSsid));
+        CarPlay.approve(ds2);
+        ipv6Cancel.cancelDeferred();
+        check(CarPlay.requestSession() == ds2 && ipv6Cancel.joining());
+        CarPlay.leave(ds2);
 
         CarPlay.stop();
         check(app.wm.failureListener == null);
