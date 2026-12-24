@@ -28,6 +28,7 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 
 /** One foreground Classic inquiry, with an optional secure inbound Wireless iAP connection. */
 final class BluetoothCarPlay extends BroadcastReceiver {
@@ -36,6 +37,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     private static final UUID DEVICE = UUID.fromString("00000000-deca-fade-deca-deafdecacafe");
     private final Activity activity;
     private final LocalSocket controller;
+    private final BooleanSupplier acceptAllowed;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable timeout = this::close;
     private final HashMap<BluetoothDevice, Integer> sizes = new HashMap<>();
@@ -47,8 +49,13 @@ final class BluetoothCarPlay extends BroadcastReceiver {
     private boolean registered;
 
     BluetoothCarPlay(Activity activity, LocalSocket controller) {
+        this(activity, controller, activity::hasWindowFocus);
+    }
+
+    BluetoothCarPlay(Activity activity, LocalSocket controller, BooleanSupplier acceptAllowed) {
         this.activity = activity;
         this.controller = controller;
+        this.acceptAllowed = acceptAllowed;
     }
 
     boolean active() {
@@ -113,7 +120,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
 
     private void offer(BluetoothSocket socket) {
         try {
-            if (active() && activity.hasWindowFocus() && BluetoothLink.permitted(activity) && bonded(socket)) {
+            if (active() && acceptAllowed.getAsBoolean() && BluetoothLink.permitted(activity) && bonded(socket)) {
                 release(incoming.replace(socket));
                 return;
             }
