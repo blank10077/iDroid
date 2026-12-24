@@ -2598,16 +2598,29 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   }
   stale.reset();
 
+  // Distinguish a stale/changed session (must fail with ENETUNREACH and never
+  // fall back onto Android's default network or a replacement session) from a
+  // local auxiliary failure while the originally selected link is still current.
+  auto fail_or_fallback = [&]() -> bool {
+    const auto now = wifi::carplay_link();
+    if (!now || now.epoch != link.epoch) {
+      errno = ENETUNREACH;
+      *out_ret = -1;
+      return true;
+    }
+    return false;
+  };
+
   if (is_mcast) {
     if (!held) {
       int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-      if (s < 0) return false;
+      if (s < 0) return fail_or_fallback();
       int one = 1;
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
       if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
         close(s);
-        return false;
+        return fail_or_fallback();
       }
       sockaddr_in local{};
       local.sin_family = AF_INET;
@@ -2617,7 +2630,7 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       // back to an ephemeral port. Fall back to the responder's own socket instead.
       if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
         close(s);
-        return false;
+        return fail_or_fallback();
       }
       ip_mreqn mr{};
       mr.imr_address.s_addr = link.local;
@@ -2632,7 +2645,7 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       mc.sin_addr.s_addr = htonl(0xe00000fb);
       if (connect(s, reinterpret_cast<sockaddr*>(&mc), sizeof mc) != 0) {
         close(s);
-        return false;
+        return fail_or_fallback();
       }
       s = move_to_private_fd(s);
       auto created = std::make_shared<OwnedCarPlayMdnsFd>(s, link.epoch);
@@ -2652,12 +2665,20 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
         }
       }
       replaced.reset();
-      if (!held) return false;
+      if (!held) {
+        errno = ENETUNREACH;
+        *out_ret = -1;
+        return true;
+      }
     }
     const auto active = wifi::carplay_link();
-    if (!active || active.epoch != link.epoch) return false;
+    if (!active || active.epoch != link.epoch) {
+      errno = ENETUNREACH;
+      *out_ret = -1;
+      return true;
+    }
     const int send_fd = held->fd.load(std::memory_order_acquire);
-    if (send_fd < 0) return false;
+    if (send_fd < 0) return fail_or_fallback();
     msghdr aux_msg{};
     aux_msg.msg_iov = iov;
     aux_msg.msg_iovlen = iovcnt;
@@ -2672,13 +2693,13 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
 
   // Unicast QU mDNS reply to the negotiated CarPlay IPv4 peer over a short-lived bound socket.
   int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-  if (s < 0) return false;
+  if (s < 0) return fail_or_fallback();
   int one = 1;
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
   if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
     close(s);
-    return false;
+    return fail_or_fallback();
   }
   sockaddr_in local{};
   local.sin_family = AF_INET;
@@ -2686,12 +2707,14 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   local.sin_port = htons(5353);
   if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
     close(s);
-    return false;
+    return fail_or_fallback();
   }
   const auto active = wifi::carplay_link();
   if (!active || active.epoch != link.epoch) {
     close(s);
-    return false;
+    errno = ENETUNREACH;
+    *out_ret = -1;
+    return true;
   }
   sockaddr_storage target = dst.storage;
   msghdr umsg{};
@@ -5190,7 +5213,9 @@ void necp_after_fork() { g_meta_lock.unlock(); g_ctl_lock.unlock(); g_necp_lock.
 // both. Apply CLOFORK before spawn file actions, CLOEXEC after them.
 void necp_reset(NecpReset how) {
   if (how != NecpReset::Exec) {
-    if (how == NecpReset::Fork) reset_carplay_mdns(/*force_close=*/true);
+    // Both Fork and Spawn children inherit any parent-thread shared_ptr reference
+    // count without that thread; force-close the inherited auxiliary fd immediately.
+    reset_carplay_mdns(/*force_close=*/true);
     for (auto& w : g_local_dgram_state) w.store(0, std::memory_order_relaxed);
   } else {
     // Guest exec replaces the image in the same Linux process (SOCK_CLOEXEC never fires).
