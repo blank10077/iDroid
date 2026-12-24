@@ -592,5 +592,41 @@ public final class BluetoothSinkTest implements BluetoothSink.Output {
         byte[] freshSdp = overlap2.reply(1);
         check(freshSdp.length == 8 && freshSdp[0] == 2 && le(freshSdp, 4) == 1 && le(freshSdp, 6) == 0x44);
         check(overlap2.replies.isEmpty());
+
+        // 5. Pending SDP connection survives guest RFCOMM open + disconnect before the final
+        // SDP Connection Response arrives: client must remain non-null while SDP_CLIENT.pending
+        // is nonzero so the response is accepted and rediscovery proceeds to RFCOMM open.
+        BluetoothSinkTest pendingSdp = new BluetoothSinkTest(true, false);
+        pendingSdp.sink.startCarPlayClient();
+        byte[] pendOpen = pendingSdp.reply(1);
+        check(pendOpen.length == 8 && pendOpen[0] == 2 && le(pendOpen, 4) == 1 && le(pendOpen, 6) == 0x44);
+        int pendId = pendOpen[1] & 255;
+        // Guest replies Pending (result=1), leaving SDP_CLIENT.pending nonzero with remote=0, closing=0.
+        pendingSdp.send(1, 3, pendId, 8, 0, 0, 0, 0x44, 0, 1, 0, 0, 0);
+        check(pendingSdp.replies.isEmpty());
+        // Before final SDP Connection Response arrives, guest opens and disconnects its own RFCOMM channel.
+        pendingSdp.open(0x43, 3);
+        pendingSdp.send(1, 6, 88, 4, 0, 0x43, 0, 68, 1);
+        pendingSdp.expect(1, 7, 88, 4, 0, 0x43, 0, 68, 1);
+        check(pendingSdp.replies.isEmpty());
+        // Now deliver the final SDP Connection Response (Success): must be accepted, configure SDP,
+        // emit the SDP query, and upon receiving the CarPlay record open RFCOMM to the guest.
+        pendingSdp.send(1, 3, pendId, 8, 0, 128, 1, 0x44, 0, 0, 0, 0, 0);
+        byte[] pendCfg = pendingSdp.reply(1);
+        check(Arrays.equals(pendCfg, bytes(4, pendCfg[1], 8, 0, 128, 1, 0, 0, 1, 2, 0xe8, 3)));
+        pendingSdp.send(1, 5, pendCfg[1], 6, 0, 0x44, 0, 0, 0, 0, 0);
+        pendingSdp.send(1, 4, 21, 8, 0, 0x44, 0, 0, 0, 1, 2, 0, 3);
+        pendingSdp.expect(1, 5, 21, 6, 0, 128, 1, 0, 0, 0, 0);
+        byte[] pendQuery = pendingSdp.reply(384);
+        check(pendQuery.length == 35 && pendQuery[0] == 6 && pendQuery[2] == 1 && pendQuery[23] == (byte) 0xfe);
+        byte[] record = bytes(0x36, 0, 41, 0x35, 39,
+                9, 0, 1, 0x35, 17, 0x1c, 0, 0, 0, 0, 0xde, 0xca, 0xfa, 0xde, 0xde, 0xca, 0xde, 0xaf, 0xde, 0xca, 0xca, 0xfe,
+                9, 0, 4, 0x35, 12, 0x35, 3, 0x19, 1, 0, 0x35, 5, 0x19, 0, 3, 8, 14);
+        pendingSdp.sink.receive(packet(0x44, fragment(1, record, 0)));
+        byte[] pendSdpDisc = pendingSdp.reply(1);
+        check(pendSdpDisc.length == 8 && pendSdpDisc[0] == 6 && le(pendSdpDisc, 6) == 0x44);
+        byte[] pendRfOpen = pendingSdp.reply(1);
+        check(pendRfOpen.length == 8 && pendRfOpen[0] == 2 && le(pendRfOpen, 4) == 3 && le(pendRfOpen, 6) == 0x43);
+        check(pendingSdp.replies.isEmpty());
     }
 }

@@ -315,7 +315,11 @@ final class BluetoothSink {
                 if (ch.local == RFCOMM) {
                     rfcomm.close();
                     serverChannel = 0;
-                    if (!audio && channel(SDP_CLIENT).remote == 0 && channel(SDP_CLIENT).closing == 0) client = null;
+                    if (!audio) {
+                        Channel sdpClient = channel(SDP_CLIENT);
+                        if (sdpClient.remote == 0 && sdpClient.pending == 0 && sdpClient.closing == 0)
+                            client = null;
+                    }
                 } else if (ch.local != SDP && ch.local != SDP_CLIENT) reset();
                 ch.remote = ch.pending = ch.closing = 0;
                 ch.configured = false;
