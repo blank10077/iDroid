@@ -1220,6 +1220,35 @@ void test_kev_filter_and_concurrency() {
   reporter.join();
 }
 
+void test_idle_bssid_noise_suppressed() {
+  wifi::Report idle{};
+  idle.powered = 1;
+  idle.associated = 0;
+  idle.rssi = -52;
+  idle.frequency = 5180;
+  idle.link_speed = 866;
+  wifi::report(idle);
+
+  int fd = open_filtered_kev(6 /* KEV_IEEE80211_CLASS */, 1);
+  KevMsg ev{};
+  while (recv_kev(fd, &ev, 20)) {}
+
+  // Changing BSSID/frequency while remaining unassociated must not emit 802.11 link storms.
+  idle.frequency = 2462;
+  idle.bssid[0] = 0x02;
+  idle.bssid[1] = 0xd2;
+  idle.bssid[5] = 0x02;
+  wifi::report(idle);
+
+  idle.frequency = 5180;
+  memset(idle.bssid, 0, sizeof idle.bssid);
+  wifi::report(idle);
+
+  check(!recv_kev(fd, &ev, 80), "idle->idle BSSID/freq noise emits no 802.11 events");
+  wifi::on_fd_closed(fd);
+  close(fd);
+}
+
 }  // namespace
 
 int main() {
@@ -1234,6 +1263,7 @@ int main() {
   test_carplay();
   test_bad_guest_pointers();
   test_kev_filter_and_concurrency();
+  test_idle_bssid_noise_suppressed();
 
   if (g_failures) {
     fprintf(stderr, "wifitest: %d failure(s)\n", g_failures);

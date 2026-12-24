@@ -865,10 +865,11 @@ bool push_transition_locked(const Report& prev, const Report& now, uint32_t prev
     pushed = true;
   }
   bool link_changed = (prev_assoc != now_assoc) ||
-                      (prev.ssid_len != now.ssid_len) ||
-                      (memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0) ||
-                      (memcmp(prev.bssid, now.bssid, 6) != 0) ||
-                      (prev.security != now.security);
+                      (now_assoc &&
+                       ((prev.ssid_len != now.ssid_len) ||
+                        (memcmp(prev.ssid, now.ssid, std::min<uint32_t>(now.ssid_len, 32)) != 0) ||
+                        (memcmp(prev.bssid, now.bssid, 6) != 0) ||
+                        (prev.security != now.security)));
   if (link_changed) {
     LinkChangedData lc{};
     lc.down = now_assoc ? 0 : 1;
