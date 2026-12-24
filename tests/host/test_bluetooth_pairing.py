@@ -119,7 +119,7 @@ STUBS = {
     """,
     "android.net.LocalSocket": """
         public final java.io.FileDescriptor fd = new java.io.FileDescriptor();
-        public boolean closed;
+        public volatile boolean closed;
         public java.io.FileDescriptor getFileDescriptor() { return fd; }
         public void close() throws java.io.IOException { closed = true; }
     """,
@@ -185,8 +185,8 @@ STUBS = {
     "android.bluetooth.BluetoothSocket": """
         public static final int TYPE_RFCOMM = 1;
         public BluetoothDevice peer = new BluetoothDevice();
-        public boolean connected = true;
-        public boolean closed;
+        public volatile boolean connected = true;
+        public volatile boolean closed;
         public BluetoothDevice getRemoteDevice() { return peer; }
         public boolean isConnected() { return connected && !closed; }
         public int getConnectionType() { return TYPE_RFCOMM; }
@@ -195,12 +195,17 @@ STUBS = {
         public void close() { closed = true; connected = false; }
     """,
     "android.bluetooth.BluetoothServerSocket": """
-        public static final java.util.List<BluetoothServerSocket> opened = new java.util.ArrayList<>();
+        public static final java.util.concurrent.BlockingQueue<BluetoothServerSocket> ready =
+                new java.util.concurrent.LinkedBlockingQueue<>();
         public final java.util.concurrent.BlockingQueue<BluetoothSocket> queue =
                 new java.util.concurrent.LinkedBlockingQueue<>();
         public volatile boolean closed;
-        public BluetoothServerSocket() { opened.add(this); }
+        private boolean announced;
         public BluetoothSocket accept() throws java.io.IOException {
+            if (!announced) {
+                announced = true;
+                ready.offer(this);
+            }
             try {
                 BluetoothSocket s = queue.take();
                 if (closed || s.closed) throw new java.io.IOException("closed");
@@ -302,13 +307,10 @@ public final class PairingReplay {
         if (!ok) throw new AssertionError(msg);
     }
 
-    private static BluetoothServerSocket awaitServer(int expectedIndex) throws Exception {
-        long until = System.currentTimeMillis() + 3000;
-        while (BluetoothServerSocket.opened.size() <= expectedIndex) {
-            if (System.currentTimeMillis() >= until) throw new AssertionError("server did not open");
-            Thread.sleep(5);
-        }
-        return BluetoothServerSocket.opened.get(expectedIndex);
+    private static BluetoothServerSocket awaitServer() throws Exception {
+        BluetoothServerSocket srv = BluetoothServerSocket.ready.poll(3, java.util.concurrent.TimeUnit.SECONDS);
+        if (srv == null) throw new AssertionError("server did not enter accept()");
+        return srv;
     }
 
     private static void awaitCondition(java.util.function.BooleanSupplier cond, String msg) throws Exception {
@@ -326,7 +328,7 @@ public final class PairingReplay {
         pairing.focus(true);
         LocalSocket ctrl1 = new LocalSocket();
         pairing.startCarInquiry(ctrl1);
-        BluetoothServerSocket srv1 = awaitServer(0);
+        BluetoothServerSocket srv1 = awaitServer();
         check(!ctrl1.closed && !srv1.closed, "listener should be open");
         act.windowFocus = false;
         pairing.focus(false);
@@ -338,7 +340,7 @@ public final class PairingReplay {
         pairing.focus(true);
         LocalSocket ctrl2 = new LocalSocket();
         pairing.startCarInquiry(ctrl2);
-        BluetoothServerSocket srv2 = awaitServer(1);
+        BluetoothServerSocket srv2 = awaitServer();
         LocalSocket vis2 = new LocalSocket();
         pairing.request(vis2);
         check(act.discoverableRequests == 1, "expected discoverable intent");
@@ -373,7 +375,7 @@ public final class PairingReplay {
         pairing.focus(true);
         LocalSocket ctrl3 = new LocalSocket();
         pairing.startCarInquiry(ctrl3);
-        BluetoothServerSocket srv3 = awaitServer(2);
+        BluetoothServerSocket srv3 = awaitServer();
         LocalSocket vis3 = new LocalSocket();
         pairing.request(vis3);
         check(act.permissionRequests == 1, "expected advertise permission prompt");
@@ -390,10 +392,15 @@ public final class PairingReplay {
         pairing.focus(false);
         check(!ctrl3.closed && !srv3.closed, "follow-up discoverable blur must keep carInquiry alive");
 
-        // 4a. Declining discoverable dialog (result(0)) while returning to foreground preserves
-        //     carInquiry once focus(true) cancels the 500ms recheck.
+        // 4a. Declining discoverable dialog (result(0)) followed by onResume()'s focus(false)
+        //     before window focus returns must preserve the pending recheck and keep carInquiry
+        //     alive once focus(true) arrives, while rejecting unguarded blurred accepts.
         pairing.result(0);
         check(vis3.closed && !ctrl3.closed && Handler.hasDelay(500L), "decline should arm 500ms focus recheck");
+        // Simulate MainActivity.onResume() calling focus(false) while hasWindowFocus() is still false.
+        pairing.focus(false);
+        check(!ctrl3.closed && !srv3.closed && Handler.hasDelay(500L),
+                "onResume focus(false) during recheck grace must keep carInquiry alive");
         // While blurred after decline, canAcceptCar() must reject any unguarded incoming socket.
         BluetoothSocket rejected = new BluetoothSocket();
         srv3.queue.offer(rejected);
@@ -404,7 +411,7 @@ public final class PairingReplay {
                 "regaining focus after decline must preserve carInquiry for paired cars");
 
         // 4b. Declining discoverable dialog without regaining focus (e.g. split-screen switch)
-        //     closes carInquiry when the 500ms recheck fires.
+        //     closes carInquiry when the 500ms recheck fires, and PiP during grace closes immediately.
         LocalSocket vis4 = new LocalSocket();
         pairing.request(vis4);
         act.windowFocus = false;
@@ -414,18 +421,36 @@ public final class PairingReplay {
         check(Handler.runDelay(500L), "expected 500ms runnable");
         check(ctrl3.closed && srv3.closed, "staying blurred after decline must close carInquiry");
 
-        // 5. Entering PiP (!current()) must close carInquiry immediately even during a pairing dialog.
+        // 5. Entering PiP (!current()) must close carInquiry immediately during a dialog or recheck grace.
         act.windowFocus = true;
         pairing.focus(true);
         LocalSocket ctrl5 = new LocalSocket();
         pairing.startCarInquiry(ctrl5);
-        BluetoothServerSocket srv5 = awaitServer(3);
+        BluetoothServerSocket srv5 = awaitServer();
         LocalSocket vis5 = new LocalSocket();
         pairing.request(vis5);
         act.pip = true;
         act.windowFocus = false;
         pairing.focus(false);
         check(ctrl5.closed && srv5.closed && vis5.closed, "PiP must immediately close carInquiry and pairing");
+        pairing.result(0); // complete the system discoverable result from the aborted request
+
+        act.pip = false;
+        act.windowFocus = true;
+        pairing.focus(true);
+        LocalSocket ctrl6 = new LocalSocket();
+        pairing.startCarInquiry(ctrl6);
+        BluetoothServerSocket srv6 = awaitServer();
+        LocalSocket vis6 = new LocalSocket();
+        pairing.request(vis6);
+        act.windowFocus = false;
+        pairing.focus(false);
+        pairing.result(0);
+        check(!ctrl6.closed && Handler.hasDelay(500L), "expected recheck before PiP");
+        act.pip = true;
+        pairing.focus(false);
+        check(ctrl6.closed && srv6.closed && !Handler.hasDelay(500L),
+                "PiP during recheck grace must close carInquiry immediately");
 
         System.out.println("PairingReplay: ok");
     }

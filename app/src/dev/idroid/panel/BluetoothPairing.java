@@ -44,7 +44,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     private BluetoothDiscovery.BondWindow<BluetoothDevice> window;
     private BluetoothDevice selected, bonded;
     private long startBy;
-    private boolean focused, offered, resume;
+    private boolean focused, offered, resume, carRecheckPending;
     private BluetoothOutput output;
     private volatile BluetoothCarPlay carInquiry;
     private BluetoothCarPlay.Session car;
@@ -67,6 +67,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     void stopCarInquiry() {
+        carRecheckPending = false;
         handler.removeCallbacks(recheckCar);
         if (carInquiry != null) carInquiry.close();
         carInquiry = null;
@@ -86,6 +87,7 @@ final class BluetoothPairing extends BroadcastReceiver {
     }
 
     private void recheckCarInquiry() {
+        carRecheckPending = false;
         if (!focused && !keepCarInquiry()) stopCarInquiry();
     }
 
@@ -293,9 +295,10 @@ final class BluetoothPairing extends BroadcastReceiver {
     void focus(boolean foreground) {
         focused = foreground;
         if (foreground) {
+            carRecheckPending = false;
             handler.removeCallbacks(recheckCar);
         } else {
-            if (!keepCarInquiry()) stopCarInquiry();
+            if (!keepCarInquiry() && !(carRecheckPending && current())) stopCarInquiry();
             audio.input(0);
             handler.removeCallbacks(route);
         }
@@ -451,6 +454,7 @@ final class BluetoothPairing extends BroadcastReceiver {
         if (!focused && carInquiry != null && !keepCarInquiry()) {
             if (!current()) stopCarInquiry();
             else {
+                carRecheckPending = true;
                 handler.removeCallbacks(recheckCar);
                 handler.postDelayed(recheckCar, 500);
             }

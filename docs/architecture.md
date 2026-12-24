@@ -629,8 +629,8 @@ After an accepted inquiry (`I`), a separate socket (`J`) keeps the
 selection window open past Inquiry Complete. Controller reset or
 power-off closes that socket, the listener and any unselected connection.
 The listener also closes on selection, timeout and loss of focus, except
-while Android's own visibility or Classic pairing prompts for the same
-Settings page are active (`onStop` still closes it).
+while Android's visibility prompt or the resulting active Classic pairing
+window for the same Settings page is in progress (`onStop` still closes it).
 
 The selected connection advertises only the Wireless iAP accessory service over
 SDP. The guest opens RFCOMM channel 1 with credit-based flow control.
