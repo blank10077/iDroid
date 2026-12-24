@@ -976,13 +976,8 @@ void test_carplay() {
   strcpy(g_exe_path, "/usr/libexec/airplayd");
   auto link = wifi::carplay_link();
   check(link.local == r.ipv4_addr && link.mask == r.ipv4_mask && link.peer == r.carplay_peer &&
-        link.session == r.carplay_session && !link.factory_subnet,
+        link.session == r.carplay_session && !link.mdns_responder,
         "session keeps real local address and negotiated peer");
-  auto factory = r;
-  factory.flags = wifi::kReportFlagFactorySubnet;
-  wifi::report(factory);
-  check(wifi::carplay_link().factory_subnet, "factory subnet report flag propagates");
-  wifi::report(r);
   for (uint32_t ip : {0u, 0x7f000001u, 0xc0a80100u, 0xc0a801ffu, 0xc0a80132u, 0xc0a80216u, 0xe00000fbu}) {
     auto bad = r;
     bad.carplay_peer = htonl(ip);

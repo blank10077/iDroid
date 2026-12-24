@@ -300,8 +300,7 @@ CarPlayLink carplay_locked() {
            (host == 1 || ((addr & host) && (addr & host) != host));
   };
   if (!unicast(r.ipv4_addr) || !unicast(r.carplay_peer)) return {};
-  return {r.ipv4_addr, r.ipv4_mask, r.carplay_peer, r.carplay_session, g_shared->carplay_epoch,
-          (r.flags & kReportFlagFactorySubnet) != 0, false};
+  return {r.ipv4_addr, r.ipv4_mask, r.carplay_peer, r.carplay_session, g_shared->carplay_epoch, false};
 }
 
 uint32_t enqueue_command_locked(CommandOp op, uint32_t arg = 0) {

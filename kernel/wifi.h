@@ -32,9 +32,6 @@ enum Security : uint8_t {
   kSecEap = 5,
 };
 
-// Bit flags in Report::flags (formerly reserved0).
-inline constexpr uint8_t kReportFlagFactorySubnet = 1;
-
 // Fixed-size payload following the 4-byte 'IDWF' magic on the Wi-Fi host link.
 // IPv4 addresses and masks are in network byte order. Other words are little-endian.
 struct Report {
@@ -50,7 +47,7 @@ struct Report {
   uint8_t ssid[32];     // UTF-8 SSID bytes
   uint8_t bssid[6];     // AP MAC address
   uint8_t security;     // Security enum value (0 = unknown)
-  uint8_t flags;        // kReportFlag* bits (0 = default / strict single peer)
+  uint8_t reserved0;    // padding for 4-byte alignment
   uint32_t carplay_peer;     // negotiated IPv4 peer, zero outside a CarPlay session
   uint32_t carplay_session;  // request generation, little endian. Zero peer while awaiting IPv4.
 };
@@ -58,7 +55,6 @@ static_assert(sizeof(Report) == 84 && offsetof(Report, carplay_peer) == 76);
 
 struct CarPlayLink {
   uint32_t local = 0, mask = 0, peer = 0, session = 0, epoch = 0;
-  bool factory_subnet = false;
   bool mdns_responder = false;
   explicit operator bool() const { return session != 0; }
   bool operator==(const CarPlayLink&) const = default;

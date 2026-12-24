@@ -405,6 +405,70 @@ static void carplay_callbacks() {
   check("multicast mDNS keeps lo0 during a display session",
         !setsockopt(mdns, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl) && !send_mdns(1, ip).err);
   close_socket(mdns);
+
+  // Audio media daemons (mediaserverd, audiomxd) share single-peer CarPlay routing and callbacks.
+  wifi::active = {ip, htonl(0xff000000), ip, 9, 4};
+  wifi::bind_result = wifi::BindResult::kConfirmed;
+  for (const char* daemon : {"/usr/sbin/mediaserverd", "/usr/libexec/audiomxd"}) {
+    strcpy(g_exe_path, daemon);
+    int b0 = wifi::binds;
+    int au = open(SOCK_DGRAM);
+    darwin_in(kAddr, htons(6000), htonl(0x7f000002));
+    check("audio daemon keeps non-peer off CarPlay route",
+          !call(B_connect, {uint64_t(au), G(kAddr), 16}).err && wifi::binds == b0);
+    darwin_in(kAddr, htons(6000), ip);
+    check("audio daemon scopes negotiated peer onto CarPlay route",
+          !call(B_connect, {uint64_t(au), G(kAddr), 16}).err && wifi::binds == b0 + 1);
+    darwin_in(kAddr, htons(6000), htonl(0x7f000002));
+    check("scoped audio daemon socket refuses unrelated peer",
+          call(B_connect, {uint64_t(au), G(kAddr), 16}).err == unreachable);
+    close_socket(au);
+
+    int cb = open(SOCK_STREAM);
+    darwin_in(kAddr, 0, ip);
+    check("audio daemon explicit local bind scopes callback",
+          !call(B_bind, {uint64_t(cb), G(kAddr), 16}).err && wifi::binds == b0 + 2);
+    check("audio daemon callback listen", !call(B_listen, {uint64_t(cb), 1}).err);
+    sockaddr_in local{};
+    socklen_t llen = sizeof local;
+    if (!getsockname(cb, reinterpret_cast<sockaddr*>(&local), &llen)) {
+      int p = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      bool started = !connect(p, reinterpret_cast<sockaddr*>(&local), llen) || errno == EINPROGRESS;
+      if (started && readable(cb, 1000)) {
+        wifi::active.peer = htonl(0x7f000002);
+        check("audio daemon refuses callback from unrelated peer",
+              call(B_accept, {uint64_t(cb), 0, 0}).err == darwin::err(ECONNABORTED));
+        wifi::active.peer = ip;
+      }
+      close(p);
+    }
+    close_socket(cb);
+  }
+
+  // ServerSocketPairOpen: an IPv6 V6ONLY ephemeral bind stays off the CarPlay link,
+  // while its companion IPv4 bind on that exact port is scoped onto the CarPlay link.
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+  int bpair = wifi::binds;
+  int v6 = static_cast<int>(call(B_socket, {30 /* AF_INET6 */, uint64_t(SOCK_DGRAM), 0}).v0);
+  int v6only = 1;
+  (void)setsockopt(v6, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof v6only);
+  uint8_t* p6 = gmem + kAddr;
+  memset(p6, 0, 28);
+  p6[0] = 28;
+  p6[1] = 30;
+  auto r6 = call(B_bind, {uint64_t(v6), G(kAddr), 28});
+  sockaddr_in6 bound6{};
+  socklen_t len6 = sizeof bound6;
+  check("V6ONLY ephemeral bind stays off CarPlay link",
+        !r6.err && wifi::binds == bpair && !getsockname(v6, reinterpret_cast<sockaddr*>(&bound6), &len6) &&
+        bound6.sin6_port != 0);
+  int v4 = open(SOCK_DGRAM);
+  darwin_in(kAddr, bound6.sin6_port, 0);
+  check("companion IPv4 bind on paired ephemeral port scopes onto CarPlay link",
+        !call(B_bind, {uint64_t(v4), G(kAddr), 16}).err && wifi::binds == bpair + 1);
+  close_socket(v4);
+  close_socket(v6);
+
   wifi::active = {};
   strcpy(g_exe_path, "/data/local/tmp/idroid/socktest");
 }

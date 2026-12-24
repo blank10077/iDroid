@@ -2397,58 +2397,11 @@ uint32_t carplay_ip(const sockaddr_storage& sa) {
   return v4;
 }
 
-bool carplay_peer_allowed(const wifi::CarPlayLink& link, uint32_t ip) {
-  if (!link || !ip) return false;
-  if (ip == link.peer) return true;
-  if (!link.factory_subnet) return false;
-  if (ip == link.local || ((ip ^ link.local) & link.mask)) return false;
-  uint32_t host = ~ntohl(link.mask);
-  uint32_t addr = ntohl(ip), first = addr >> 24, local_first = ntohl(link.local) >> 24;
-  return first && first < 224 && (first != 127 || local_first == 127) &&
-         (host == 1 || ((addr & host) && (addr & host) != host));
-}
-
-bool carplay_link_local_ipv6(uint32_t local_v4, in6_addr* out_addr, uint32_t* out_ifindex) {
-  if (!local_v4 || !out_addr || !out_ifindex) return false;
-  ifaddrs* list = nullptr;
-  if (getifaddrs(&list) != 0 || !list) return false;
-  char ifname[IF_NAMESIZE] = {};
-  for (ifaddrs* it = list; it; it = it->ifa_next) {
-    if (!it->ifa_name || !it->ifa_addr || !(it->ifa_flags & IFF_UP) ||
-        (it->ifa_flags & (IFF_LOOPBACK | IFF_POINTOPOINT)))
-      continue;
-    if (it->ifa_addr->sa_family == AF_INET &&
-        reinterpret_cast<sockaddr_in*>(it->ifa_addr)->sin_addr.s_addr == local_v4) {
-      strncpy(ifname, it->ifa_name, sizeof(ifname) - 1);
-      break;
-    }
-  }
-  bool found = false;
-  if (ifname[0]) {
-    uint32_t idx = if_nametoindex(ifname);
-    if (idx > 1) {
-      for (ifaddrs* it = list; it; it = it->ifa_next) {
-        if (!it->ifa_name || !it->ifa_addr || strcmp(it->ifa_name, ifname) != 0) continue;
-        if (it->ifa_addr->sa_family != AF_INET6) continue;
-        const auto& a6 = reinterpret_cast<sockaddr_in6*>(it->ifa_addr)->sin6_addr;
-        if (IN6_IS_ADDR_LINKLOCAL(&a6)) {
-          *out_addr = a6;
-          *out_ifindex = idx;
-          found = true;
-          break;
-        }
-      }
-    }
-  }
-  freeifaddrs(list);
-  return found;
-}
-
 // airplayd's ServerSocketPairOpen opens an ephemeral port (port=0) on one
 // address family first, then binds the companion family to that exact
 // kernel-assigned port. Track those ephemeral ports per CarPlay epoch so the
-// companion socket is scoped onto the CarPlay Wi-Fi link while well-known
-// receiver ports (e.g. 7000) remain loopback-only.
+// companion IPv4 / dual-stack socket is scoped onto the CarPlay Wi-Fi link
+// while well-known receiver ports (e.g. 7000) remain loopback-only.
 struct CarPlayPairedPort {
   uint32_t epoch = 0;
   uint16_t port_be = 0;
@@ -2549,58 +2502,15 @@ int carplay_mdns(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
   return 0;
 }
 
-bool is_ipv6_mdns_mcast(const sockaddr_in6& sa) {
-  if (sa.sin6_port != htons(5353)) return false;
-  const uint8_t* b = sa.sin6_addr.s6_addr;
-  if (b[0] != 0xff || b[1] != 0x02 || b[15] != 0xfb) return false;
-  for (int i = 4; i < 15; ++i) {
-    if (b[i] != 0) return false;
-  }
-  return true;
-}
-
-int carplay_mdns_v6(const wifi::CarPlayLink& link, std::vector<uint8_t>& control) {
-  in6_addr ll6{};
-  uint32_t display = 0;
-  if (!carplay_link_local_ipv6(link.local, &ll6, &display) || display <= 1) return 0;
-  in6_pktinfo info{};
-  cmsghdr* selected = nullptr;
-  msghdr msg{};
-  msg.msg_control = control.data();
-  msg.msg_controllen = control.size();
-  for (auto* c = CMSG_FIRSTHDR(&msg); c; c = CMSG_NXTHDR(&msg, c)) {
-    if (c->cmsg_level != IPPROTO_IPV6 || c->cmsg_type != kLinuxIpv6PktInfo) continue;
-    if (c->cmsg_len != CMSG_LEN(sizeof info)) return d::EINVAL_;
-    memcpy(&info, CMSG_DATA(c), sizeof info);
-    if (info.ipi6_ifindex && static_cast<uint32_t>(info.ipi6_ifindex) != display) return 0;
-    selected = c;
-  }
-  if (wifi::carplay_link() != link) return d::err(ENETUNREACH);
-  info.ipi6_ifindex = display;
-  info.ipi6_addr = ll6;
-  if (selected) {
-    memcpy(CMSG_DATA(selected), &info, sizeof info);
-    return 0;
-  }
-  size_t end = control.size();
-  control.resize(end + CMSG_SPACE(sizeof info), 0);
-  auto* c = reinterpret_cast<cmsghdr*>(control.data() + end);
-  c->cmsg_level = IPPROTO_IPV6;
-  c->cmsg_type = kLinuxIpv6PktInfo;
-  c->cmsg_len = CMSG_LEN(sizeof info);
-  memcpy(CMSG_DATA(c), &info, sizeof info);
-  return 0;
-}
-
-// Per-process auxiliary mDNS senders bound via Android Network.bindSocket() for
+// Per-process auxiliary IPv4 mDNS sender bound via Android Network.bindSocket() for
 // local-only restricted CarPlay Wi-Fi networks (WifiNetworkSpecifier on Android 11-16).
-// Each cached multicast sender is connect()-ed to 224.0.0.251:5353 or ff02::fb:5353 so
-// Linux's UDP inbound lookup can never match an incoming peer packet onto it,
-// leaving mDNSResponder's own sockets intact for reception and post-CarPlay traffic.
+// The cached multicast sender is connect()-ed to 224.0.0.251:5353 so Linux's UDP inbound
+// lookup can never match an incoming peer packet onto it, leaving mDNSResponder's own
+// sockets intact for reception and post-CarPlay traffic. Unicast QU replies are restricted
+// strictly to the negotiated single IPv4 peer.
 struct CarPlayMdnsSender {
   uint32_t epoch = 0;
   int fd4 = -1;
-  int fd6 = -1;
 };
 CarPlayMdnsSender g_carplay_mdns{};
 std::atomic<bool> g_carplay_mdns_active{false};
@@ -2616,18 +2526,14 @@ int move_to_private_fd(int fd) {
 }
 
 void reset_carplay_mdns(bool close_fds) {
-  int old4 = -1, old6 = -1;
+  int old4 = -1;
   {
     std::lock_guard<std::mutex> lock(g_meta_lock);
     old4 = g_carplay_mdns.fd4;
-    old6 = g_carplay_mdns.fd6;
     g_carplay_mdns = {};
     g_carplay_mdns_active.store(false, std::memory_order_release);
   }
-  if (close_fds) {
-    if (old4 >= 0) close(old4);
-    if (old6 >= 0) close(old6);
-  }
+  if (close_fds && old4 >= 0) close(old4);
 }
 
 bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& control,
@@ -2640,22 +2546,11 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
   }
   const int display = static_cast<int>(default_host_ifindex());
   if (display <= 1) return false;
+  if (dst.storage.ss_family != AF_INET) return false;
 
-  const bool is_v4 = (dst.storage.ss_family == AF_INET);
-  const bool is_v6 = (dst.storage.ss_family == AF_INET6);
-  if (!is_v4 && !is_v6) return false;
-
-  bool is_mcast = false, is_ucast = false;
-  if (is_v4) {
-    const auto& d4 = reinterpret_cast<const sockaddr_in&>(dst.storage);
-    is_mcast = (d4.sin_port == htons(5353) && d4.sin_addr.s_addr == htonl(0xe00000fb));
-    is_ucast = carplay_peer_allowed(link, d4.sin_addr.s_addr);
-  } else {
-    const auto& d6 = reinterpret_cast<const sockaddr_in6&>(dst.storage);
-    if (d6.sin6_scope_id && static_cast<int>(d6.sin6_scope_id) != display) return false;
-    is_mcast = is_ipv6_mdns_mcast(d6);
-    is_ucast = IN6_IS_ADDR_LINKLOCAL(&d6.sin6_addr);
-  }
+  const auto& d4 = reinterpret_cast<const sockaddr_in&>(dst.storage);
+  const bool is_mcast = (d4.sin_port == htons(5353) && d4.sin_addr.s_addr == htonl(0xe00000fb));
+  const bool is_ucast = (d4.sin_addr.s_addr == link.peer);
   if (!is_mcast && !is_ucast) return false;
 
   // Respect explicit non-CarPlay interface/source selection (e.g. lo0).
@@ -2664,102 +2559,64 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
     chk.msg_control = const_cast<uint8_t*>(control.data());
     chk.msg_controllen = control.size();
     for (auto* c = CMSG_FIRSTHDR(&chk); c; c = CMSG_NXTHDR(&chk, c)) {
-      if (is_v4 && c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
+      if (c->cmsg_level == IPPROTO_IP && c->cmsg_type == kLinuxIpPktInfo &&
           c->cmsg_len == CMSG_LEN(sizeof(in_pktinfo))) {
         in_pktinfo info{};
         memcpy(&info, CMSG_DATA(c), sizeof info);
         if (info.ipi_ifindex && info.ipi_ifindex != display) return false;
         if (!info.ipi_ifindex && info.ipi_spec_dst.s_addr && info.ipi_spec_dst.s_addr != link.local)
           return false;
-      } else if (is_v6 && c->cmsg_level == IPPROTO_IPV6 && c->cmsg_type == kLinuxIpv6PktInfo &&
-                 c->cmsg_len == CMSG_LEN(sizeof(in6_pktinfo))) {
-        in6_pktinfo info6{};
-        memcpy(&info6, CMSG_DATA(c), sizeof info6);
-        if (info6.ipi6_ifindex && static_cast<int>(info6.ipi6_ifindex) != display) return false;
       }
     }
   }
 
-  // Rotate cached senders on epoch transition.
-  int stale4 = -1, stale6 = -1;
+  // Rotate cached sender on epoch transition.
+  int stale4 = -1;
   int cached_fd = -1;
   {
     std::lock_guard<std::mutex> lock(g_meta_lock);
     if (g_carplay_mdns.epoch != link.epoch) {
       stale4 = g_carplay_mdns.fd4;
-      stale6 = g_carplay_mdns.fd6;
       g_carplay_mdns = {};
       g_carplay_mdns.epoch = link.epoch;
       g_carplay_mdns_active.store(true, std::memory_order_release);
     }
-    if (is_mcast) cached_fd = is_v4 ? g_carplay_mdns.fd4 : g_carplay_mdns.fd6;
+    if (is_mcast) cached_fd = g_carplay_mdns.fd4;
   }
   if (stale4 >= 0) close(stale4);
-  if (stale6 >= 0) close(stale6);
 
   if (is_mcast) {
     int send_fd = cached_fd;
     if (send_fd < 0) {
-      int s = socket(is_v4 ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+      int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
       if (s < 0) return false;
       int one = 1;
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
       (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-      if (is_v6) (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
       if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
         close(s);
         return false;
       }
-      bool ok = false;
-      if (is_v4) {
-        sockaddr_in local{};
-        local.sin_family = AF_INET;
-        local.sin_addr.s_addr = link.local;
-        local.sin_port = htons(5353);
-        if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
-          local.sin_port = 0;
-          (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
-        }
-        ip_mreqn mr{};
-        mr.imr_address.s_addr = link.local;
-        mr.imr_ifindex = display;
-        (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &mr, sizeof mr);
-        int ttl = 255, loop = 1;
-        (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
-        (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
-        sockaddr_in mc{};
-        mc.sin_family = AF_INET;
-        mc.sin_port = htons(5353);
-        mc.sin_addr.s_addr = htonl(0xe00000fb);
-        ok = (connect(s, reinterpret_cast<sockaddr*>(&mc), sizeof mc) == 0);
-      } else {
-        in6_addr ll6{};
-        uint32_t ll_if = 0;
-        if (carplay_link_local_ipv6(link.local, &ll6, &ll_if) && ll_if > 1) {
-          sockaddr_in6 local6{};
-          local6.sin6_family = AF_INET6;
-          local6.sin6_addr = ll6;
-          local6.sin6_scope_id = ll_if;
-          local6.sin6_port = htons(5353);
-          if (bind(s, reinterpret_cast<sockaddr*>(&local6), sizeof local6) != 0) {
-            local6.sin6_port = 0;
-            (void)bind(s, reinterpret_cast<sockaddr*>(&local6), sizeof local6);
-          }
-          int mif = static_cast<int>(ll_if), hops = 255, loop = 1;
-          (void)setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_IF, &mif, sizeof mif);
-          (void)setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_HOPS, &hops, sizeof hops);
-          (void)setsockopt(s, IPPROTO_IPV6, IPV6_MULTICAST_LOOP, &loop, sizeof loop);
-          sockaddr_in6 mc6{};
-          mc6.sin6_family = AF_INET6;
-          mc6.sin6_port = htons(5353);
-          mc6.sin6_addr.s6_addr[0] = 0xff;
-          mc6.sin6_addr.s6_addr[1] = 0x02;
-          mc6.sin6_addr.s6_addr[15] = 0xfb;
-          mc6.sin6_scope_id = ll_if;
-          ok = (connect(s, reinterpret_cast<sockaddr*>(&mc6), sizeof mc6) == 0);
-        }
+      sockaddr_in local{};
+      local.sin_family = AF_INET;
+      local.sin_addr.s_addr = link.local;
+      local.sin_port = htons(5353);
+      if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
+        local.sin_port = 0;
+        (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
       }
-      if (!ok) {
+      ip_mreqn mr{};
+      mr.imr_address.s_addr = link.local;
+      mr.imr_ifindex = display;
+      (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_IF, &mr, sizeof mr);
+      int ttl = 255, loop = 1;
+      (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_TTL, &ttl, sizeof ttl);
+      (void)setsockopt(s, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof loop);
+      sockaddr_in mc{};
+      mc.sin_family = AF_INET;
+      mc.sin_port = htons(5353);
+      mc.sin_addr.s_addr = htonl(0xe00000fb);
+      if (connect(s, reinterpret_cast<sockaddr*>(&mc), sizeof mc) != 0) {
         close(s);
         return false;
       }
@@ -2768,13 +2625,12 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
       {
         std::lock_guard<std::mutex> lock(g_meta_lock);
         if (g_carplay_mdns.epoch == link.epoch) {
-          int& slot = is_v4 ? g_carplay_mdns.fd4 : g_carplay_mdns.fd6;
-          if (slot < 0) {
-            slot = s;
+          if (g_carplay_mdns.fd4 < 0) {
+            g_carplay_mdns.fd4 = s;
             send_fd = s;
           } else {
             dup_close = s;
-            send_fd = slot;
+            send_fd = g_carplay_mdns.fd4;
           }
         } else {
           dup_close = s;
@@ -2795,48 +2651,28 @@ bool try_send_carplay_mdns(const Address& dst, const std::vector<uint8_t>& contr
     return true;
   }
 
-  // Unicast QU mDNS reply to a CarPlay peer: send over a short-lived bound socket so it
-  // traverses Android's restricted local-only Wi-Fi table and never steals inbound replies.
-  int s = socket(is_v4 ? AF_INET : AF_INET6, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  // Unicast QU mDNS reply to the negotiated CarPlay IPv4 peer over a short-lived bound socket.
+  int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (s < 0) return false;
   int one = 1;
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
   (void)setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &one, sizeof one);
-  if (is_v6) (void)setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof one);
   if (wifi::bind_carplay_socket(s, link) != wifi::BindResult::kConfirmed) {
     close(s);
     return false;
   }
-  sockaddr_storage target = dst.storage;
-  socklen_t target_len = dst.len;
-  if (is_v4) {
-    sockaddr_in local{};
-    local.sin_family = AF_INET;
-    local.sin_addr.s_addr = link.local;
-    local.sin_port = htons(5353);
-    if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
-      local.sin_port = 0;
-      (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
-    }
-  } else {
-    in6_addr ll6{};
-    uint32_t ll_if = 0;
-    if (carplay_link_local_ipv6(link.local, &ll6, &ll_if) && ll_if > 1) {
-      sockaddr_in6 local6{};
-      local6.sin6_family = AF_INET6;
-      local6.sin6_addr = ll6;
-      local6.sin6_scope_id = ll_if;
-      local6.sin6_port = htons(5353);
-      if (bind(s, reinterpret_cast<sockaddr*>(&local6), sizeof local6) != 0) {
-        local6.sin6_port = 0;
-        (void)bind(s, reinterpret_cast<sockaddr*>(&local6), sizeof local6);
-      }
-      reinterpret_cast<sockaddr_in6&>(target).sin6_scope_id = ll_if;
-    }
+  sockaddr_in local{};
+  local.sin_family = AF_INET;
+  local.sin_addr.s_addr = link.local;
+  local.sin_port = htons(5353);
+  if (bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local) != 0) {
+    local.sin_port = 0;
+    (void)bind(s, reinterpret_cast<sockaddr*>(&local), sizeof local);
   }
+  sockaddr_storage target = dst.storage;
   msghdr umsg{};
   umsg.msg_name = &target;
-  umsg.msg_namelen = target_len;
+  umsg.msg_namelen = dst.len;
   umsg.msg_iov = iov;
   umsg.msg_iovlen = iovcnt;
   ssize_t r;
@@ -2870,59 +2706,27 @@ int route_carplay(int fd, const Address& dst, std::vector<uint8_t>* control = nu
   if (ip) {
     const bool is_mdns_mcast = reinterpret_cast<const sockaddr_in&>(dst.storage).sin_port == htons(5353) &&
                                ip == htonl(0xe00000fb);
-    const bool is_mdns_unicast = !strcmp(g_exe_path, "/usr/sbin/mDNSResponder") &&
-                                 carplay_peer_allowed(link, ip);
+    const bool is_mdns_unicast = !strcmp(g_exe_path, "/usr/sbin/mDNSResponder") && ip == link.peer;
     if (is_mdns_mcast || is_mdns_unicast) {
       if (control) return carplay_mdns(link, *control);
       if (is_mdns_unicast) return 0;
       in_addr local{link.local};
       return setsockopt(fd, IPPROTO_IP, IP_MULTICAST_IF, &local, sizeof local) ? d::err(errno) : 0;
     }
-  } else if (dst.storage.ss_family == AF_INET6 && !strcmp(g_exe_path, "/usr/sbin/mDNSResponder")) {
-    const auto& dst6 = reinterpret_cast<const sockaddr_in6&>(dst.storage);
-    if (is_ipv6_mdns_mcast(dst6) || IN6_IS_ADDR_LINKLOCAL(&dst6.sin6_addr)) {
-      if (control) return carplay_mdns_v6(link, *control);
-      return 0;
-    }
   }
   if (!is_carplay_media_daemon(g_exe_path)) return 0;
   auto meta = socket_meta(fd, false);
-  if (ip) {
-    if (!carplay_peer_allowed(link, ip)) return meta && meta->carplay.load() ? d::err(ENETUNREACH) : 0;
-    return meta && scope_carplay(fd, *meta, link) ? 0 : d::err(ENETUNREACH);
-  }
-  if (dst.storage.ss_family == AF_INET6 && link.factory_subnet) {
-    const auto& dst6 = reinterpret_cast<const sockaddr_in6&>(dst.storage);
-    if (IN6_IS_ADDR_LINKLOCAL(&dst6.sin6_addr)) {
-      return meta && scope_carplay(fd, *meta, link) ? 0 : d::err(ENETUNREACH);
-    }
-  }
-  return meta && meta->carplay.load() ? d::err(ENETUNREACH) : 0;
+  if (ip != link.peer) return meta && meta->carplay.load() ? d::err(ENETUNREACH) : 0;
+  return meta && scope_carplay(fd, *meta, link) ? 0 : d::err(ENETUNREACH);
 }
 
-// Keep the negotiated receiver (or factory CarPlay local-only subnet) as the
-// only possible source, even before a TCP accept or the first datagram on the
-// sender's ephemeral clock socket. The filter is on our own IPv4 socket and
-// needs no privileged packet socket.
-bool filter_carplay_peer(int fd, const wifi::CarPlayLink& link) {
-  if (!link.factory_subnet) {
-    sock_filter code[] = {
-        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF + 12)),
-        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(link.peer), 0, 1),
-        BPF_STMT(BPF_RET | BPF_K, UINT32_MAX),
-        BPF_STMT(BPF_RET | BPF_K, 0),
-    };
-    sock_fprog filter{static_cast<unsigned short>(std::size(code)), code};
-    return setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &filter, sizeof filter) == 0;
-  }
-  const uint32_t local_h = ntohl(link.local);
-  const uint32_t mask_h = ntohl(link.mask);
-  const uint32_t net_h = local_h & mask_h;
+// Keep the negotiated receiver as the only possible source, even before a
+// TCP accept or the first datagram on the sender's ephemeral clock socket.
+// The filter is on our own IPv4 socket and needs no privileged packet socket.
+bool filter_carplay_peer(int fd, uint32_t peer) {
   sock_filter code[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, static_cast<uint32_t>(SKF_NET_OFF + 12)),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, local_h, 3, 0),
-      BPF_STMT(BPF_ALU | BPF_AND | BPF_K, mask_h),
-      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, net_h, 0, 1),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, ntohl(peer), 0, 1),
       BPF_STMT(BPF_RET | BPF_K, UINT32_MAX),
       BPF_STMT(BPF_RET | BPF_K, 0),
   };
@@ -2935,7 +2739,6 @@ Sys bind_guest(int fd, Address& addr) {
   auto ordinary = [&] { return host(bind(fd, addr.ptr(), addr.len)); };
   const bool is_airplay = !strcmp(g_exe_path, "/usr/libexec/airplayd");
   if (!link || (!is_airplay && !is_carplay_media_daemon(g_exe_path))) return ordinary();
-  bool v6_link_local = false;
   uint16_t req_port_be = 0;
   if (addr.storage.ss_family == AF_INET) {
     auto& a = reinterpret_cast<sockaddr_in&>(addr.storage);
@@ -2954,39 +2757,26 @@ Sys bind_guest(int fd, Address& addr) {
     socklen_t len = sizeof only;
     if (getsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &only, &len)) return ordinary();
     if (only) {
-      if (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && !IN6_IS_ADDR_LINKLOCAL(&a.sin6_addr))
-        return ordinary();
-      if (!is_airplay && IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr)) return ordinary();
-      in6_addr ll6{};
-      uint32_t ll_if = 0;
-      if (carplay_link_local_ipv6(link.local, &ll6, &ll_if) &&
-          (IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) || memcmp(&a.sin6_addr, &ll6, sizeof ll6) == 0)) {
-        a.sin6_addr = ll6;
-        a.sin6_scope_id = ll_if;
-        v6_link_local = true;
-      } else {
-        // No IPv6 link-local on the CarPlay interface (e.g. loopback tests or pure IPv4):
-        // still record the kernel-assigned ephemeral port so ServerSocketPairOpen's
-        // companion IPv4 bind(0.0.0.0:port) is recognized and scoped onto the CarPlay link.
-        Sys res = ordinary();
-        if (!res.err && !req_port_be && is_airplay) record_paired_carplay_port(link.epoch, bound_port_be(fd));
-        return res;
-      }
-    } else {
-      if (!is_airplay && carplay_ip(addr.storage) != link.local) return ordinary();
-      if (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && carplay_ip(addr.storage) != link.local)
-        return ordinary();
-      a.sin6_addr = {};
-      a.sin6_addr.s6_addr[10] = a.sin6_addr.s6_addr[11] = 0xff;
-      memcpy(a.sin6_addr.s6_addr + 12, &link.local, 4);
-      a.sin6_scope_id = 0;
+      // Keep native IPv6 sockets off the CarPlay link (preserving single-peer IPv4 isolation),
+      // while recording airplayd's ephemeral port so ServerSocketPairOpen's companion IPv4
+      // bind(0.0.0.0:port) is recognized and scoped onto the CarPlay link.
+      Sys res = ordinary();
+      if (!res.err && !req_port_be && is_airplay) record_paired_carplay_port(link.epoch, bound_port_be(fd));
+      return res;
     }
+    if (!is_airplay && carplay_ip(addr.storage) != link.local) return ordinary();
+    if (!IN6_IS_ADDR_UNSPECIFIED(&a.sin6_addr) && carplay_ip(addr.storage) != link.local)
+      return ordinary();
+    a.sin6_addr = {};
+    a.sin6_addr.s6_addr[10] = a.sin6_addr.s6_addr[11] = 0xff;
+    memcpy(a.sin6_addr.s6_addr + 12, &link.local, 4);
+    a.sin6_scope_id = 0;
   } else {
     return ordinary();
   }
   auto meta = socket_meta(fd, false);
   if (!meta || !scope_carplay(fd, *meta, link)) return Sys::fail(d::err(ENETUNREACH));
-  if (!v6_link_local && !filter_carplay_peer(fd, link)) return Sys::fail(d::err(errno));
+  if (!filter_carplay_peer(fd, link.peer)) return Sys::fail(d::err(errno));
   Sys result = ordinary();
   if (!result.err) {
     meta->carplay_callback.store(true, std::memory_order_release);
@@ -2997,18 +2787,9 @@ Sys bind_guest(int fd, Address& addr) {
 
 bool carplay_callback(int listener, const wifi::CarPlayLink& link,
                       const sockaddr_storage& local, const sockaddr_storage* peer) {
-  if (!link || !is_carplay_media_daemon(g_exe_path)) return false;
-  bool match = false;
-  if (uint32_t lip = carplay_ip(local); lip != 0) {
-    match = lip == link.local && (!peer || carplay_peer_allowed(link, carplay_ip(*peer)));
-  } else if (local.ss_family == AF_INET6) {
-    const auto& l6 = reinterpret_cast<const sockaddr_in6&>(local).sin6_addr;
-    if (IN6_IS_ADDR_LINKLOCAL(&l6)) {
-      match = !peer || (peer->ss_family == AF_INET6 &&
-                        IN6_IS_ADDR_LINKLOCAL(&reinterpret_cast<const sockaddr_in6&>(*peer).sin6_addr));
-    }
-  }
-  if (!match) return false;
+  if (!link || !is_carplay_media_daemon(g_exe_path) || carplay_ip(local) != link.local ||
+      (peer && carplay_ip(*peer) != link.peer))
+    return false;
   auto meta = socket_meta(listener, false);
   return meta && meta->carplay_callback.load(std::memory_order_acquire) &&
          meta->carplay.load(std::memory_order_acquire) == carplay_scope(link);
