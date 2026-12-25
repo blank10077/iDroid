@@ -243,6 +243,7 @@ STUBS = {
         static volatile boolean requestApproved;
         static int targetCreations;
         static int handoffCalls;
+        static int cancels;
         static Object route() { return activeRoute; }
         static int requestSession() { return pendingSession; }
         static BluetoothHandoff.Target handoffTarget() {
@@ -250,6 +251,7 @@ STUBS = {
             return new BluetoothHandoff.Target() {
                 boolean used;
                 boolean joined;
+                volatile boolean requested;
                 @Override public void handoff(String s, String p, String h, int port) {
                     if (used || port < 1 || port > 65535 || CarPlayRoute.ipv4(h) == null) return;
                     used = true;
@@ -257,8 +259,11 @@ STUBS = {
                     new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
                         pendingSession = 1;
                         joined = true;
+                        requested = true;
                     });
                 }
+                @Override public boolean requested() { return requested; }
+                @Override public void cancel() { ++cancels; }
                 @Override public boolean joining() {
                     return joined && requestApproved && (pendingSession != 0 || activeRoute != null);
                 }
@@ -269,6 +274,8 @@ STUBS = {
         interface Target {
             void handoff(String s, String p, String h, int port);
             default boolean joining() { return false; }
+            default boolean requested() { return false; }
+            default void cancel() {}
         }
         private final Target target;
         BluetoothHandoff(Target t) { this.target = t; }
@@ -456,9 +463,12 @@ public class BluetoothCarPlaySessionTest {
         CarPlay.activeRoute = null;
         check(!session.joining() && session.keySize() == -1,
                 "spent handoff with no active Wi-Fi retires session on EOF even while focused");
+        check(CarPlay.cancels == 0, "losing RFCOMM must not cancel the session's handoff target");
         session.close();
         check(!session.joining() && BluetoothLink.adapter.lastServer.closed && act.lastReceiver == null,
                 "close() tears down reconnect server and receiver");
+        session.close();
+        check(CarPlay.cancels == 1, "close() cancels the handoff target once");
 
         // 6. Before any handoff is sent (e.g. auth-only RFCOMM), reconnect window lasts 90 s then expires.
         SystemClock.nowMs = 150_000L;

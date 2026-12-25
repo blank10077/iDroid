@@ -232,7 +232,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         private final int generation = Kernel.generation();
         private final Object stateLock = new Object();
         private final Object listenerLock = new Object();
-        private final BluetoothHandoff.Target handoffTarget = wrapHandoff(CarPlay.handoffTarget());
+        private final BluetoothHandoff.Target handoffTarget = CarPlay.handoffTarget();
         private BluetoothSocket socket;
         private int observedSize;
         private BluetoothSocket pendingSocket;
@@ -241,8 +241,6 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         private long openBy = SystemClock.elapsedRealtime() + 30_000;
         private long reattachUntil;
         private volatile boolean closed;
-        private boolean handoffAttempted;
-        private boolean handoffSettled;
         private boolean reattachNeeded;
         private BluetoothRfcomm.Reader reader;
         private int openCount;
@@ -260,43 +258,13 @@ final class BluetoothCarPlay extends BroadcastReceiver {
             this.observedSize = observedSize;
         }
 
-        private BluetoothHandoff.Target wrapHandoff(BluetoothHandoff.Target delegate) {
-            if (delegate == null) return null;
-            return new BluetoothHandoff.Target() {
-                @Override public void handoff(String ssid, String passphrase, String host, int port) {
-                    delegate.handoff(ssid, passphrase, host, port);
-                    if (port >= 1 && port <= 65535 && CarPlayRoute.ipv4(host) != null) {
-                        boolean schedule;
-                        synchronized (stateLock) {
-                            schedule = !handoffAttempted;
-                            handoffAttempted = true;
-                        }
-                        // Queue behind CarPlay.handoffTarget()'s main-thread join() post so
-                        // isHandoffSpent() never fires before CarPlay.requestSession() is set.
-                        if (schedule && !main.post(() -> {
-                            synchronized (stateLock) {
-                                handoffSettled = true;
-                            }
-                        })) {
-                            synchronized (stateLock) {
-                                handoffSettled = true;
-                            }
-                        }
-                    }
-                }
-
-                @Override public boolean joining() {
-                    return delegate.joining();
-                }
-            };
-        }
-
         boolean joining() {
             return !closed && handoffTarget != null && handoffTarget.joining();
         }
 
         private boolean isHandoffSpentLocked() {
-            return handoffSettled && !joining() && CarPlay.route() == null && CarPlay.requestSession() == 0;
+            return handoffTarget != null && handoffTarget.requested() && !joining()
+                    && CarPlay.route() == null && CarPlay.requestSession() == 0;
         }
 
         boolean isHandoffSpent() {
