@@ -172,8 +172,9 @@ func TestDNSJob(t *testing.T) {
 // v36 disabled the DeviceConfiguration services. v37 disabled sirittsd (#3461).
 // v38 disabled imagent (#1627).
 // v39 still disabled mediaanalysisd (#3703).
+// v40 kept com.apple.icloud.fmflocatord.
 func TestJobRepruneOldRoot(t *testing.T) {
-	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", ""} {
+	for _, stamp := range []string{"p1-2-v3\n", "p1-2-v7\n", "p1-2-v10\n", "p1-2-v11\n", "p1-2-v12\n", "p1-2-v13\n", "p1-2-v14\n", "p1-2-v15\n", "p1-2-v16\n", "p1-2-v17\n", "p1-2-v18\n", "p1-2-v19\n", "p1-2-v20\n", "p1-2-v21\n", "p1-2-v22\n", "p1-2-v23\n", "p1-2-v24\n", "p1-2-v25\n", "p1-2-v26\n", "p1-2-v27\n", "p1-2-v29\n", "p1-2-v30\n", "p1-2-v36\n", "p1-2-v36-noapp\n", "p1-2-v37\n", "p1-2-v38\n", "p1-2-v39\n", "p1-2-v39-noapp\n", "p1-2-v40\n", ""} {
 		name := strings.TrimSpace(stamp)
 		if name == "" {
 			name = "unstamped"
@@ -329,6 +330,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	const symptomsDiag = "com.apple.symptomsd-diag"
 	original[jobKey(symptomsDiag)] = map[string]any{
 		"Label": symptomsDiag, "MachServices": map[string]any{"com.apple.aps.diagnosticpipeline.tasking": true}}
+	const fmflocatord = "com.apple.icloud.fmflocatord"
+	original[jobKey(fmflocatord)] = map[string]any{
+		"Label": fmflocatord, "MachServices": map[string]any{"com.apple.icloud.fmflocatord": true}}
 	const poster = "/System/Library/ExtensionKit/Extensions/CollectionsPoster.appex"
 	cache := filepath.Join(xpc, "launchd.plist")
 	firmware := map[string]any{
@@ -430,6 +434,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	if jobs[jobKey(symptomsDiag)] != nil {
 		t.Error("symptomsd-diag still holds its Mach services")
 	}
+	if jobs[jobKey(fmflocatord)] != nil {
+		t.Error("fmflocatord still holds its Mach services")
+	}
 	if _, ok := doc["AppExtensions"].(map[string]any)[poster]; !ok {
 		t.Error("poster extension still pruned")
 	}
@@ -463,6 +470,9 @@ func repruneRoot(t *testing.T, stamp string, fresh, brokenApp bool) {
 	}
 	if disabled[symptomsDiag] != true {
 		t.Error("symptomsd-diag not in disabled.plist")
+	}
+	if disabled[fmflocatord] != true {
+		t.Error("fmflocatord not in disabled.plist")
 	}
 	if !fresh && disabled["com.example.kept"] != true {
 		t.Error("unrelated disabled override was lost")
@@ -1796,7 +1806,7 @@ func TestLskddDisabled(t *testing.T) {
 	}
 }
 
-func TestMacPicturesForExistingHome(t *testing.T) {
+func TestMacHomeDirectoriesForExistingHome(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "Users", macDefaultUser)
 	data := filepath.Join(home, "Library/Containers/com.apple.photolibraryd/Data")
@@ -1807,36 +1817,46 @@ func TestMacPicturesForExistingHome(t *testing.T) {
 	if err := os.Symlink("../../../../Pictures", pictures); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
 	library := filepath.Join(pictures, "Photos Library.photoslibrary")
 	if err := os.Mkdir(library, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
+	trashed := filepath.Join(home, ".Trash", "Existing.txt")
+	if err := os.WriteFile(trashed, []byte("existing Trash contents"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
 	if info, err := os.Stat(library); err != nil || !info.IsDir() {
 		t.Fatalf("existing library lost: %v", err)
 	}
+	if got, err := os.ReadFile(trashed); err != nil || string(got) != "existing Trash contents" {
+		t.Fatalf("existing Trash contents changed: %q, %v", got, err)
+	}
 }
 
-func TestMacPicturesKeepsUserLink(t *testing.T) {
+func TestMacHomeDirectoriesKeepUserLinks(t *testing.T) {
 	root := t.TempDir()
 	home := filepath.Join(root, "Users", macDefaultUser)
 	if err := os.MkdirAll(home, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	pictures := filepath.Join(home, "Pictures")
-	if err := os.Symlink("Offline", pictures); err != nil {
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if err := os.Symlink("Offline", filepath.Join(home, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := ensureMacHomeDirectories(root); err != nil {
 		t.Fatal(err)
 	}
-	if err := ensureMacPictures(root); err != nil {
-		t.Fatal(err)
-	}
-	if got, err := os.Readlink(pictures); err != nil || got != "Offline" {
-		t.Fatalf("Pictures link changed: %q, %v", got, err)
+	for _, name := range []string{"Pictures", ".Trash"} {
+		if got, err := os.Readlink(filepath.Join(home, name)); err != nil || got != "Offline" {
+			t.Fatalf("%s link changed: %q, %v", name, got, err)
+		}
 	}
 }
 
@@ -1897,8 +1917,11 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if err := prepareMacOSData(root); err != nil {
 		t.Fatalf("prepareMacOSData: %v", err)
 	}
-	if info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser, "Pictures")); err != nil || !info.IsDir() {
-		t.Fatalf("missing Pictures directory: %v", err)
+	for _, name := range []string{"Pictures", ".Trash"} {
+		info, err := os.Stat(filepath.Join(root, "Users", macDefaultUser, name))
+		if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s must be a private directory: %v (%v)", name, info, err)
+		}
 	}
 
 	// Verify /.resolve/33 -> .. symlink and non-0700/0600 permissions.
@@ -1914,6 +1937,7 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 		{"private/var/db", 0o755},
 		{"private/var/db/.AppleSetupDone", 0o644},
 		{"Library/Preferences/com.apple.windowserver.plist", 0o644},
+		{"Library/Preferences/com.apple.WindowServer.plist", 0o644},
 		{"private/var/db/dslocal/nodes/Default/users/darwin.plist", 0o600},
 		{"Library/Preferences/com.apple.loginwindow.plist", 0o644},
 	} {
@@ -1995,6 +2019,14 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if ws["CAEnableDeepFramebuffer"] != false || ws["CADeviceUseCIF10"] != false || ws["CAUseSWCursor"] != false {
 		t.Fatalf("windowserver prefs = %#v", ws)
 	}
+	rawWS, err = os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ws = nil
+	if _, err := plist.Unmarshal(rawWS, &ws); err != nil || ws["CAEnableIOSurfaceCompression"] != false {
+		t.Fatalf("WindowServer surface default: %#v (%v)", ws, err)
+	}
 
 	// Verify LaunchAgents pruning: Finder kept with RunAtLoad, Siri removed, someother stripped to on-demand.
 	if _, err := os.Stat(filepath.Join(root, "System/Library/LaunchAgents/com.apple.Siri.plist")); err == nil {
@@ -2074,6 +2106,9 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	if gp["CAEnableDeepFramebuffer"] != false || gp["CADeviceUseCIF10"] != false || gp["CAUseSWCursor"] != false {
 		t.Errorf("repairMacOSData did not enforce 8-bit FB prefs: %#v", gp)
 	}
+	if _, set := gp["CAEnableIOSurfaceCompression"]; set {
+		t.Errorf("WindowServer surface preference leaked into global preferences: %#v", gp)
+	}
 
 	// Verify undecodable existing preference files return an error and are not clobbered.
 	corrupt := []byte("not a valid plist")
@@ -2089,6 +2124,42 @@ func TestPrepareMacOSDataUmaskAndLaunchAgents(t *testing.T) {
 	}
 	if string(gotCorrupt) != string(corrupt) {
 		t.Fatalf("undecodable plist was modified: got %q, want %q", gotCorrupt, corrupt)
+	}
+}
+
+func TestEnsureMacLinearWindowServerSurfacesPreservesPreferences(t *testing.T) {
+	const key = "CAEnableIOSurfaceCompression"
+	root := t.TempDir()
+	path := filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist")
+	if err := ensureMacLinearWindowServerSurfaces(root); err != nil {
+		t.Fatal(err)
+	}
+	for _, existing := range []map[string]any{{"Other": "keep"}, {"Other": "keep", key: true}} {
+		if err := writePlist(path, existing); err != nil {
+			t.Fatal(err)
+		}
+		if err := ensureMacLinearWindowServerSurfaces(root); err != nil {
+			t.Fatal(err)
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var prefs map[string]any
+		want := existing[key] == true
+		if _, err := plist.Unmarshal(data, &prefs); err != nil || prefs[key] != want || prefs["Other"] != "keep" {
+			t.Fatalf("WindowServer prefs = %#v (%v), want %s=%v and Other=keep", prefs, err, key, want)
+		}
+	}
+	bad := []byte("invalid WindowServer plist")
+	if err := os.WriteFile(path, bad, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureMacLinearWindowServerSurfaces(root); err == nil {
+		t.Fatal("accepted an invalid WindowServer plist")
+	}
+	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, bad) {
+		t.Fatalf("modified invalid WindowServer plist: %q (%v)", data, err)
 	}
 }
 
@@ -2292,6 +2363,15 @@ func checkMacLaunchdUpgrade(t *testing.T, previous string) {
 	syscall.Umask(oldMask)
 	if err != nil {
 		t.Fatalf("jobCmd: %v", err)
+	}
+
+	surfacePrefs, err := os.ReadFile(filepath.Join(root, "Library/Preferences/com.apple.WindowServer.plist"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ws map[string]any
+	if _, err := plist.Unmarshal(surfacePrefs, &ws); err != nil || ws["CAEnableIOSurfaceCompression"] != false {
+		t.Fatalf("WindowServer surface default after upgrade: %#v (%v)", ws, err)
 	}
 
 	stampPath := filepath.Join(root, "System/Library/xpc/.launchd.pruned")
@@ -4559,5 +4639,74 @@ func TestPruneSpaceAttributiondClearsDeviceTreeLimit(t *testing.T) {
 func TestMacKeepsSuhelperd(t *testing.T) {
 	if macDisabledDaemons["com.apple.suhelperd"] {
 		t.Fatal("com.apple.suhelperd must not be disabled: softwareupdated downloads through it")
+	}
+}
+
+// A pre-migration watch has both a pruned job cache and a disabled override.
+// Keep the daemon on demand and leave other platforms' overrides alone.
+func TestWatchHealthliteMigration(t *testing.T) {
+	const label = "com.apple.healthlited"
+	root := t.TempDir()
+	write := func(path string, value any) {
+		t.Helper()
+		b, err := plist.Marshal(value, plist.BinaryFormat)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, b, 0644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	read := func(path string) map[string]any {
+		t.Helper()
+		b, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if _, err := plist.Unmarshal(b, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+	write(filepath.Join(root, "System/Library/CoreServices/SystemVersion.plist"), map[string]any{"ProductName": "Watch OS"})
+	dir := filepath.Join(root, "System/Library/xpc")
+	cache := filepath.Join(dir, "launchd.plist")
+	write(cache+".orig", map[string]any{"LaunchDaemons": map[string]any{
+		label: map[string]any{"Label": label, "RunAtLoad": true, "KeepAlive": true,
+			"LaunchEvents": map[string]any{"event": true}, "MachServices": map[string]any{label: true}},
+	}})
+	write(cache, map[string]any{"LaunchDaemons": map[string]any{"other": map[string]any{"Label": "other"}}})
+	if err := os.WriteFile(filepath.Join(dir, ".launchd.pruned"), []byte(launchdPruneVersion), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := pruneLaunchdCache(root); err != nil {
+		t.Fatal(err)
+	}
+	jobs, _ := read(cache)["LaunchDaemons"].(map[string]any)
+	job, _ := jobs[label].(map[string]any)
+	services, _ := job["MachServices"].(map[string]any)
+	if services[label] != true {
+		t.Fatalf("missing service: %v", job)
+	}
+	for _, key := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents"} {
+		if _, ok := job[key]; ok {
+			t.Errorf("kept %s", key)
+		}
+	}
+	for _, watch := range []bool{false, true} {
+		db := t.TempDir()
+		path := filepath.Join(db, "disabled.plist")
+		write(path, map[string]any{label: true, "unrelated": true})
+		if err := disableDaemons(db, watch); err != nil {
+			t.Fatal(err)
+		}
+		d := read(path)
+		if _, disabled := d[label]; disabled == watch || d["unrelated"] != true {
+			t.Errorf("watch=%t disabled=%t unrelated=%v", watch, disabled, d["unrelated"])
+		}
 	}
 }

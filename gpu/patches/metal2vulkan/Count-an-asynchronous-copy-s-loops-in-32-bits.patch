@@ -108,7 +108,7 @@ index 2475eeae798c68c2a3e52c3c569ddf18f9cbdc50..17f780970629b6ff4e58a81fdf2e15e9
      })?;
      Ok(())
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index af0b347304eecd329910ec2cda6377388e3627d1..63a82110a3c8c1a283cbbc4f00c1c974350e9965 100644
+index ec6ccffc9c4f518384ea786ce940f8dbb93b7900..b6d4a6ea81ac222f4d0e4bc7b668cbdb583e16cb 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;

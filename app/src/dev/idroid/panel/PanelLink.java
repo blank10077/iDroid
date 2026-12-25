@@ -19,18 +19,18 @@ import java.nio.ByteOrder;
  * samples (MotionSensors) go out. Reconnects for as long as it runs.
  */
 final class PanelLink {
-    private static final int FRAME = 0x42464449;  // 'IDFB'
+    static final int FRAME = 0x42464449;  // 'IDFB'
     static final int POWER = 0x57504449;  // 'IDPW': also the first thing a server sends
     private static final int TOUCH = 0x43544449;  // 'IDTC'
     private static final int TRACKPAD = 0x50544449;  // 'IDTP'
     private static final int POINTER = 0x54504449;  // 'IDPT'
-    private static final int KEY = 0x594B4449;    // 'IDKY'
+    static final int KEY = 0x594B4449;    // 'IDKY'
     private static final int KEYBOARD = 0x424B4449; // 'IDKB'
     private static final int KEYBOARD_KEY = 0x4b4b4449; // 'IDKK'
     private static final int KEYBOARD_LEDS = 0x4C4B4449; // 'IDKL'
     private static final int WHEEL = 0x52434449;  // 'IDCR'
-    private static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
-    private static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
+    static final int NO_PICTURES = 0x504E4449;  // 'IDNP'
+    static final int SENSOR_RATE = 0x52534449;  // 'IDSR'
     private static final int DEVICE_MOTION = 0x4D444449;   // 'IDDM'
     private static final int COMPASS_MOTION = 0x4D434449;  // 'IDCM'
     private static final int CURSOR_OPT_IN = 0x55434449;  // 'IDCU'
@@ -263,6 +263,17 @@ final class PanelLink {
         packet(KEY).putInt(page).putInt(usage).putInt(down ? 1 : 0).putInt(0);
     }
 
+    void consumerChord(int... changes) {
+        send(chord(PAGE_CONSUMER, changes));
+    }
+
+    private static ByteBuffer chord(int page, int[] changes) {
+        ByteBuffer packet = ByteBuffer.allocate(changes.length * 20).order(ByteOrder.LITTLE_ENDIAN);
+        for (int k : changes)
+            packet.putInt(KEY).putInt(page).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
+        return packet;
+    }
+
     // One outbox entry: a reconnect or batch boundary must not split the two key records.
     void keyPair(int page, int first, boolean firstDown, int second, boolean secondDown) {
         send(keys(page, first, firstDown, second, secondDown));
@@ -299,10 +310,7 @@ final class PanelLink {
         if (outgoing.size() == 0) notifyAll();
         for (int i = 0; i < text.length(); i++) {
             int[] keys = MacKeyMap.textKeys(text.charAt(i));
-            ByteBuffer packet = ByteBuffer.allocate(keys.length * 20).order(ByteOrder.LITTLE_ENDIAN);
-            for (int k : keys)
-                packet.putInt(KEY).putInt(PAGE_KEYBOARD).putInt(Math.abs(k)).putInt(k > 0 ? 1 : 0).putInt(0);
-            outgoing.text(packet.array(), keys[0] == MacKeyMap.HID_LALT);
+            outgoing.text(chord(PAGE_KEYBOARD, keys).array(), keys[0] == MacKeyMap.HID_LALT);
         }
         return true;
     }

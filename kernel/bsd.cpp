@@ -279,7 +279,10 @@ Sys send_video_surface(int fd, uint64_t arg) {
   if (!iosurface::ram_pixels(frame.id, frame.y, bytes, &at) ||
       !gpu::surface_ram(&ram, &capacity) || at > capacity || bytes > capacity - at || at > INT32_MAX)
     return Sys::fail(d::EINVAL_);
+  // The app writes the pages itself, and does not stop where this process is killed.
+  if (!iosurface::keep(frame.id)) return Sys::fail(d::EINVAL_);
   auto result = avc::write_surface(fd, ram, static_cast<uint32_t>(at), static_cast<uint32_t>(frame.uv - frame.y));
+  iosurface::let_go(frame.id);
   if (result == avc::Transfer::Fallback) return Sys::fail(d::EIO_);
   return Sys::ok(result == avc::Transfer::Complete ? 0 : 1);
 }
@@ -4238,6 +4241,12 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         if (!proc::set_container(static_cast<int32_t>(args[0]), cpath)) return Sys::fail(d::ESRCH_);
         return Sys::ok();
       }
+      // With a yes, a program takes its temporary directory inside its container. The argument's
+      // shape is only known from an iOS guest, so the other systems keep the answer below.
+      if (strcmp(policy, "Sandbox") == 0 && call == 0x43 && identity::ios()) {
+        const int e = sandbox::container_expected(a[2]);
+        return e ? Sys::fail(e) : Sys::ok();
+      }
       if (strcmp(policy, "Sandbox") == 0 && (call == 0 || call == 1 || call == 0x1e)) {
         // sandbox_apply_bytecode, sandbox_init_with_parameters, sandbox_init_from_pid: the
         // process enters a sandbox.
@@ -4445,12 +4454,17 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         // process was spawned as an app, otherwise the legacy class (4: qos_class_main() is then
         // QOS_CLASS_DEFAULT, never unspecified).
         uint64_t main_qos = qos_nice::main_priority(app), hint = 0x16f000000ull;
-        uint32_t policy = 0x100 | 0;   // ulock-based mutexes, first-fit
+        // mutex_default_policy: what a mutex without a policy of its own gets. 0 is XNU's
+        // default (its sysctl kern.pthread_mutex_default_policy): first-fit, on psynch.
+        uint32_t policy = 0;
+        // The structure is packed: stack_addr_hint, eight bytes, follows
+        // mach_thread_self_offset at 36, not at the next multiple of eight
+        // (tests/abi/pthread_defaults.c).
         memcpy(data + 16, &main_qos, 8);
-        memcpy(data + 40, &hint, 8);   // stack_addr_hint
-        memcpy(data + 48, &policy, 4);
+        memcpy(data + 36, &hint, 8);   // stack_addr_hint
+        memcpy(data + 44, &policy, 4);
         if (!copy_out(a[3] + 16, data + 16, 8) ||
-            !copy_out(a[3] + 40, data + 40, 12))
+            !copy_out(a[3] + 36, data + 36, 12))
           return Sys::fail(d::EFAULT_);
       } else if (has_16) {
         if (!copy_in(&dq_off, a[3] + 8, 8)) return Sys::fail(d::EFAULT_);

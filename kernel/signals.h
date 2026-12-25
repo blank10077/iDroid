@@ -89,6 +89,9 @@ struct ThreadHost {
   uint32_t qos_policy_state;
   int32_t nice_delta;
   int32_t nice_lock;
+  // What the shared cache's reads of TPIDR_EL0 get: the thread's CPU and cluster
+  // (cpu_topo.h cpu_register, loader.cpp patch_shared_cache_fast_svc).
+  uint64_t cpu_register;
 };
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
@@ -222,6 +225,8 @@ void guest_signals_on_exec(ThreadHost* th);
 // pthread_create for every thread of the kernel's: it starts with kDumpSignal blocked (a
 // thread that will run guest code takes it in thread_prepare).
 int create_host_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
+// The same for a thread that will run guest code, which sets its own niceness (threads.cpp).
+int create_guest_thread(pthread_t* t, const pthread_attr_t* attr, void* (*main)(void*), void* arg);
 
 // Installs the signal handlers (process-wide) and the seccomp filter that traps every
 // `svc` issued from the guest range (inherited by new threads and forks).
