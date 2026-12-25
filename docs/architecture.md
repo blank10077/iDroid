@@ -655,9 +655,16 @@ The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
-`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. Only a
-complete start-session message with a usable IPv4 peer and port can trigger
-`WifiNetworkSpecifier`. Android retains control of network consent.
+`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. A complete
+start-session message (`0x4301`) with a usable IPv4 peer and port triggers
+`WifiNetworkSpecifier` immediately; incomplete `0x4301` announcements are
+ignored. Factory head units that send credential-only iAP2 messages (`0x5701`
+or `0x5703`, supporting WPA2 and WPA3) without advertising `0x4301` in `0x1d01`
+also trigger a local-only request and discover the single on-link IPv4 peer
+from DHCP or the interface gateway once associated. Android retains control of
+network consent, automatic retries stop on user rejection, and `Target.joining()`
+stays true across those retries until the user declines, retries run out, or
+the network ends.
 
 `WifiLink` announces a request with a zero peer and a nonzero request
 identifier in the last eight bytes of its status record. Android starts

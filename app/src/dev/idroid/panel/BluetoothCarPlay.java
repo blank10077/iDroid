@@ -677,6 +677,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
                 pendingObservedSize = 0;
                 pendingRetireAt = 0;
             }
+            if (handoffTarget != null) handoffTarget.cancel();
             detachOwner();
             main.post(this::stopReconnectListenerLocked);
             release(toRelease);
