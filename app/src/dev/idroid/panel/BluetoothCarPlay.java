@@ -266,6 +266,7 @@ final class BluetoothCarPlay extends BroadcastReceiver {
         @Override public synchronized void close() {
             if (closed) return;
             closed = true;
+            if (target != null) target.cancel();
             release(socket);
         }
     }
