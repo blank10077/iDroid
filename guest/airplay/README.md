@@ -18,7 +18,7 @@ the Android phone's.
 - **H.264.** With some receivers `airplayd` does not hand the screen to `avconferenced` and
   encodes it as H.264 itself, asking for `ftvc`. On an iPhone guest it gets
   `/dev/idroid-carplay-encoder`, the app's `camera.sock` in mode 11 (compatible with camera
-  mode 8's wire format), with or without `--carplay`
+  mode 8's wire format), also with `--no-carplay`
   ([CarPlay display encoder](../carplay/README.md)). This too is hardware only, on Android 10 or
   later.
 - **The cache patch** (`codePatches` in `tools/fwprep/cache.go`, VideoProcessing) takes HEVC
