@@ -638,8 +638,18 @@ The panel passes the byte stream through unchanged. A bounded socket
 reader hands data and EOF to the sink thread. Closing the channel,
 losing focus or ending the boot retires the stream. While Android asks
 about the accessory's Wi-Fi, a request that the guest approved keeps the
-stream open without the focus until that request ends. `BluetoothSinkTest`
-exercises the protocol and reader with in-memory packets.
+stream open without the focus until that request ends. For a selected
+CarPlay session, the virtual ACL also stays alive across a bounded RFCOMM
+reconnect window (and while the approved CarPlay Wi-Fi request or route
+remains active), with a peer-restricted listener so a head unit can open a
+replacement RFCOMM socket without another inquiry, keeping the session's
+one-shot Wi-Fi handoff target and falling back to 250 ms polling once
+RFCOMM disconnects. Once a Wi-Fi handoff has been spent and no Wi-Fi
+request or route remains active (including pre-approved networks that show
+no dialog), the session retires on EOF or on a fresh foreground inquiry so
+normal guest selection can create a new handoff target. `BluetoothSinkTest`
+exercises the protocol, restart state machine and reader with in-memory
+packets.
 
 #### Wireless CarPlay display
 
@@ -647,9 +657,19 @@ The [optional display](../guest/carplay/README.md#wireless-setup) adds a Wi-Fi
 handoff to the same Bluetooth transport. When the guest has not opened RFCOMM,
 the serial-only sink can also query the guest's advertised iAP service and
 initiate the channel. The original packets reach the guest unchanged.
-`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. Only a
-complete start-session message with a usable IPv4 peer and port can trigger
-`WifiNetworkSpecifier`. Android retains control of network consent.
+`BluetoothHandoff` reads the selected stream's Wi-Fi parameters. A complete
+start-session message (`0x4301`) with a usable IPv4 peer and port triggers
+`WifiNetworkSpecifier` immediately; incomplete `0x4301` announcements are
+ignored. Factory head units that send credential-only iAP2 messages (`0x5701`
+or `0x5703`, supporting WPA2 and WPA3) without advertising `0x4301` in `0x1d01`
+also trigger a local-only request and discover the single on-link IPv4 peer
+from DHCP or the interface gateway once associated. If the accessory names its
+Wi-Fi channel, the request passes it on so that Android scans it first; without
+that, a network missed by the first scan takes ten seconds or more to appear in
+Android's dialog. Android retains control of
+network consent, automatic retries stop on user rejection, and `Target.joining()`
+stays true across those retries until the user declines, retries run out, or
+the network ends.
 
 `WifiLink` announces a request with a zero peer and a nonzero request
 identifier in the last eight bytes of its status record. Android starts

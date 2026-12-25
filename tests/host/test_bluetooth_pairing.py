@@ -223,6 +223,8 @@ STUBS = {
     """,
     "android.bluetooth.BluetoothAdapter": """
         public static final String ACTION_STATE_CHANGED = "state";
+        public static final String EXTRA_STATE = "adapter_state";
+        public static final int STATE_OFF = 10, STATE_ON = 12;
         public static final String ACTION_REQUEST_DISCOVERABLE = "discoverable";
         public static final String EXTRA_DISCOVERABLE_DURATION = "dur";
         public static final int SCAN_MODE_CONNECTABLE = 21;
@@ -284,12 +286,16 @@ STUBS = {
         interface Target {
             void handoff(String ssid, String passphrase, String host, int port);
             default boolean joining() { return false; }
+            default boolean requested() { return false; }
+            default void cancel() {}
         }
         BluetoothHandoff(Target t) {}
         void accept(byte[] data) {}
     """,
     "dev.idroid.panel.CarPlay": """
         static BluetoothHandoff.Target handoffTarget() { return null; }
+        static Object route() { return null; }
+        static int requestSession() { return 0; }
     """,
 }
 
@@ -451,6 +457,32 @@ public final class PairingReplay {
         pairing.focus(false);
         check(ctrl6.closed && srv6.closed && !Handler.hasDelay(500L),
                 "PiP during recheck grace must close carInquiry immediately");
+
+        // 7. While a car session is live, its car reconnecting under the visibility dialog
+        //    continues that session instead of becoming a new candidate.
+        act.pip = false;
+        act.windowFocus = true;
+        pairing.focus(true);
+        BluetoothSocket carSock = new BluetoothSocket();
+        BluetoothCarPlay.Session live = new BluetoothCarPlay.Session(act, carSock, 16);
+        live.attachOwner();
+        BluetoothServerSocket reattach = awaitServer();
+        LocalSocket ctrl7 = new LocalSocket();
+        pairing.startCarInquiry(ctrl7);
+        BluetoothServerSocket srv7 = awaitServer();
+        check(reattach.closed && !srv7.closed, "the inquiry's listener replaces the session's own");
+        pairing.request(new LocalSocket());
+        act.windowFocus = false;
+        pairing.focus(false);
+        BluetoothSocket again = new BluetoothSocket();
+        again.peer = carSock.peer;
+        srv7.queue.offer(again);
+        awaitCondition(live::consumeReattachNeeded, "the live session must take its car's new socket");
+        check(!again.closed && carSock.closed && pairing.carCandidate() == null,
+                "a reattached socket must not be offered for selection");
+        live.close();
+        pairing.stopCarInquiry();
+        check(again.closed && srv7.closed, "closing the session and the inquiry releases both sockets");
 
         System.out.println("PairingReplay: ok");
     }
